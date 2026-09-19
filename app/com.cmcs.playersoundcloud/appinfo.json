@@ -1,0 +1,12 @@
+{
+	"id": "com.cmcs.playersoundcloud",
+	"version": "4.4.2",
+	"vendor": "CMCS",
+	"type": "web",
+	"main": "index.html",
+	"title": "SoundCloud Player",
+	"icon": "icon.png",
+	"splashicon": "iconload.png",
+	"uiRevision": 2,
+	"tapToShareSupported": "true"
+}

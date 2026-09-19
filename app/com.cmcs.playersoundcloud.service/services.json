@@ -1,0 +1,48 @@
+{
+	"id": "com.cmcs.playersoundcloud.service",
+	"description": "SoundCloud Player audio buffer service -- assembles HLS to a local file so <audio> can play it, since this device's media pipeline is deliberately kept on TLS 1.0 (see SCAudioService.js header)",
+	"activityTimeout": 600,
+	"services": [
+		{
+			"name": "com.cmcs.playersoundcloud.service",
+			"description": "SoundCloud Player audio buffer service (transient: current + next track only)",
+			"commands": [
+				{
+					"name": "fetchTrack",
+					"assistant": "FetchTrackCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "getFetchStatus",
+					"assistant": "GetFetchStatusCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "cancelFetch",
+					"assistant": "CancelFetchCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "releaseTrack",
+					"assistant": "ReleaseTrackCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "clearCache",
+					"assistant": "ClearCacheCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "discoverClientId",
+					"assistant": "DiscoverClientIdCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "httpRequest",
+					"assistant": "HttpRequestCommandAssistant",
+					"public": true
+				}
+			]
+		}
+	]
+}

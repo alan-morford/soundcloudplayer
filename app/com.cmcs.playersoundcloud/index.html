@@ -1,0 +1,256 @@
+<html>
+<head>
+  <title>Continuous SoundCloud Player</title>
+  <link href='css/core.css' rel='stylesheet' type='text/css'>
+
+  <script type="text/javascript" src="js/sc-device.js"></script>
+  <script type="text/javascript" src="js/sc-config.js"></script>
+  <script type="text/javascript" src="js/sc-mock.js"></script>
+  <script type="text/javascript" src="js/build.js"></script>
+  <script type="text/javascript" src="demo/downpour.fm/js/view.js"></script>
+  <!-- No enyo. This is a plain web app (appinfo type "web") and nothing here
+       calls into the framework, but loading it injects enyo-build.css, whose
+       own "body { background-color: #d8d8d8 }" lands after core.css at equal
+       specificity and wins - painting a near-white band in #ui's 10px inset
+       on device. Invisible in a desktop browser, where this path 404s. -->
+<link rel="stylesheet" type="text/css" href="css/scrollbar.css">
+
+<script type="application/javascript" src="js/iscroll.js?v4"></script>
+<script type="text/javascript">
+
+var myScroll;
+var resultsScroll;
+
+function loaded() {
+	myScroll = new iScroll('wrapper', { scrollbarClass: 'myScrollbar' });
+}
+
+// The global touchmove preventDefault below kills native scrolling everywhere,
+// which is why every scrollable region needs its own iScroll instance. The
+// results list is one; it is created lazily because it has no height until the
+// search pane is first shown.
+window.refreshResultsScroll = function() {
+	var wrap = document.querySelector('.results-wrap');
+	if (!wrap || !wrap.offsetHeight) { return; }
+
+	if (!resultsScroll) {
+		resultsScroll = new iScroll(wrap, { scrollbarClass: 'myScrollbar' });
+	} else {
+		resultsScroll.refresh();
+	}
+	resultsScroll.scrollTo(0, 0, 0);
+};
+
+document.addEventListener('touchmove', function (e) { e.preventDefault(); }, false);
+
+document.addEventListener('DOMContentLoaded', loaded, false);
+
+</script>
+  			<script type="text/javascript">
+			function MyLoad() {
+				if(window.PalmSystem) {
+					window.PalmSystem.stageReady();
+					// Was a hardcoded setWindowOrientation("right"), which is
+					// landscape only on a portrait-native panel. The TouchPad
+					// Go is landscape-native, so "right" turned the app
+					// sideways into portrait there. See js/sc-device.js.
+					SCDevice.applyLandscape();
+				}
+			}
+		</script>
+<style type="text/css" media="all">
+body,ul,li {
+	padding:0;
+	margin:0;
+	border:0;
+}
+
+body {
+	font-size:12px;
+	-webkit-user-select:none;
+    -webkit-text-size-adjust:none;
+	font-family:helvetica;
+}
+
+#header {
+	position:absolute; z-index:2;
+	top:8px; left:0;
+	width:100%;
+	height:45px;
+	line-height:45px;
+	background-color:#111;
+	background-image:-webkit-gradient(linear, 0 0, 0 100%, color-stop(0, #222), color-stop(0.05, #666), color-stop(1, #111));
+	background-image:-moz-linear-gradient(top, #222, #666 5%, #111);
+	background-image:-o-linear-gradient(top, #222, #666 5%, #111);
+	padding:0;
+	color:#eee;
+	font-size:20px;
+	text-align:center;
+}
+
+#header a {
+	color:#f3f3f3;
+	text-decoration:none;
+	font-weight:bold;
+	text-shadow:0 -1px 0 rgba(0,0,0,0.5);
+}
+
+#footer {
+	position:fixed; z-index:2;
+	bottom:16px; left:436px;
+	width:572px;
+	height:30px;
+	background-color:#222;
+	background-image:-webkit-gradient(linear, 0 0, 0 100%, color-stop(0, #222), color-stop(0.02, #666), color-stop(1, #111));
+	background-image:-moz-linear-gradient(top, #222, #666 2%, #111);
+	background-image:-o-linear-gradient(top, #222, #666 2%, #111);
+	padding:0;
+	border-top:1px solid #444;
+}
+
+#wrapper {
+	position:absolute; z-index:1;
+	top:45px; bottom:48px; left:0;
+	width:100%;
+	background:#aaa;
+	overflow:auto;
+}
+
+#scroller {
+	position:absolute; z-index:1;
+/*	-webkit-touch-callout:none;*/
+	-webkit-tap-highlight-color:rgba(0,0,0,0);
+	width:100%;
+	padding:0;
+}
+
+#scroller ul {
+	list-style:none;
+	padding:0;
+	margin:0;
+	width:100%;
+	text-align:left;
+}
+
+#scroller li {
+	padding:0 10px;
+	height:40px;
+	line-height:40px;
+	border-bottom:1px solid #ccc;
+	border-top:1px solid #fff;
+	background-color:#fafafa;
+	font-size:14px;
+}
+
+#myFrame {
+	position:absolute;
+	top:0; left:0;
+}
+
+</style>
+</head>
+<body onload="MyLoad()">
+  <div id="ui" class="ui-box">
+    <div id="player"></div>
+
+    <div id="playlist">
+      <div id="buttons">
+        <ul>
+          <li class="unselectable playlist"><a href="#playlist">playlist (<span class="count">0</span>)</a></li>
+          <li class="unselectable search"><a href="#search">search</a></li>
+          <li class="unselectable help"><a href="#help">help</a></li>
+          <!-- about tab hidden; the .about pane markup is kept below and is
+               still reachable at #about if it is ever wanted back. -->
+        </ul>
+      </div>
+	  <div id="header">SoundCloud Player</div>
+      <div id="wrapper" class="content scroller">
+
+        <div class="playlist page">
+          <div class="playlist-status"></div>
+          <ul class="queue"></ul>
+        </div>
+
+        <div class="search page">
+          <input type="text" name="query" class="search-query" value="" />
+          <a href="#" class="do-search">&#9654;</a>
+
+          <div class="search-mode">
+            <a href="#" class="mode-tracks selected">tracks</a>
+            <a href="#" class="mode-playlists">playlists</a>
+            <a href="#" class="mode-users">artists</a>
+            <a href="#" class="mode-genres">genres</a>
+          </div>
+
+          <div class="no-results">
+            <h1>Search SoundCloud</h1>
+            <p>
+              Type above and press enter (or tap the arrow) to search
+              <b>tracks</b>, <b>playlists</b> or <b>artists</b> &mdash; or pick a
+              <b>genre</b> for the latest uploads. Results are added to your playlist.
+            </p>
+            <p>
+              Try: dubstep, dnb, ambient, lo-fi, metal &hellip;
+            </p>
+          </div>
+
+          <div class="search-status"></div>
+          <div class="results-wrap"><ul class="results"></ul></div>
+        </div>
+
+        <div class="help page">
+          <h1>Basic Usage</h1>
+          <p>
+            Open <b>search</b>, type what you want to hear, and press enter. Matching tracks are
+            appended to your playlist; tap any track to play it. When a track finishes, the next
+            one starts automatically.
+          </p>
+
+          <h1>Keys</h1>
+          <p>
+            Left / right arrow &mdash; previous / next track.<br />
+            Space &mdash; play or pause.<br />
+            [ and ] &mdash; jump backward / forward.
+          </p>
+
+          <h1>If things go horribly wrong</h1>
+          <p>
+            Click <a class="reset" href="#">here</a> and everything will be reset.
+          </p>
+        </div>
+
+        <div class="about page">
+          <h1>Another SoundCloud player?</h1>
+          <p>
+            This is a revival of a player that shipped for webOS in 2011 and stopped working when
+            SoundCloud retired plain http, replaced its client-key auth with OAuth, and deleted
+            Groups &mdash; which was this app's entire browsing model.
+          </p>
+          <p>
+            Group browsing is gone; search took its place. You can search <b>tracks</b>,
+            <b>playlists</b> and <b>artists</b>, or pick a <b>genre</b> for recent uploads.
+            Anything you tap is added to the queue, and adding never interrupts whatever is
+            already playing.
+          </p>
+          <p>
+            This tablet's media pipeline is held at an old TLS version and cannot fetch from
+            SoundCloud's CDN itself, so a companion service downloads each track to local
+            storage and the player plays it from there &mdash; that is the wait you see as
+            &ldquo;Buffering&rdquo;. The next track is pulled down while the current one plays,
+            so only the first track of a session waits, and each file is deleted as playback
+            moves past it. This is a buffer, not a library: the queue starts empty every launch.
+          </p>
+          <p>
+            Major-label catalogue is encrypted with Widevine, which this device has no way to
+            decrypt, so those tracks are left out of results along with uploads that publish
+            only a 30-second preview. What plays here is independent SoundCloud &mdash; which
+            is most of SoundCloud.
+          </p>
+        </div>
+      </div>
+
+  </div>
+   </div> 
+   <div id="footer"></div>
+</body>
+</html>

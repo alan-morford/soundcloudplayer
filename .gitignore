@@ -1,0 +1,6 @@
+# Built packages. palm-package writes these at the repo root on every build;
+# the shipped ones are attached to GitHub releases instead of being committed.
+/com.cmcs.playersoundcloud_*.ipk
+
+# original/ is deliberately NOT ignored - it holds the 2011 ipk this project
+# was reconstructed from, which nothing here can regenerate.

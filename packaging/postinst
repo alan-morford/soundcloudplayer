@@ -1,0 +1,37 @@
+#!/bin/sh
+# Registers com.cmcs.playersoundcloud.service on the LS2 bus.
+#
+# palm-install / Quick Install only copy the service's files into place; that
+# alone is NOT enough - without an explicit LS2 registration any
+# palm://com.cmcs.playersoundcloud.service/ call fails with "Service does not
+# exist" even with the files present. webOS's on-device installer runs a
+# package's ipkg-style postinst as root right after install, so baking the
+# registration in here means no manual novacom step on any installer.
+#
+# Idempotent and expected to run on every install/reinstall - webOS wipes
+# these /var/palm/ls2 files each time, so this must run every time.
+#
+# Same approach as the sibling mlbatbat project's packaging/postinst.
+SVC=com.cmcs.playersoundcloud.service
+DIR=/media/cryptofs/apps/usr/palm/services/$SVC
+
+cat > /var/palm/ls2/services/pub/$SVC <<INNER
+[D-BUS Service]
+Name=$SVC
+Exec=/usr/bin/run-js-service -n $DIR
+INNER
+cp /var/palm/ls2/services/pub/$SVC /var/palm/ls2/services/prv/$SVC
+
+cat > /var/palm/ls2/roles/pub/$SVC.json <<'JSON'
+{ "role": { "exeName":"js", "type":"regular", "allowedNames":["com.cmcs.playersoundcloud.service"] },
+  "permissions": [ { "service":"com.cmcs.playersoundcloud.service", "inbound":["*"], "outbound":["*"] } ] }
+JSON
+sed 's/"outbound":\["\*"\]/"outbound":[]/' /var/palm/ls2/roles/pub/$SVC.json > /var/palm/ls2/roles/prv/$SVC.json
+
+# Don't let an old instance keep serving stale code after an upgrade.
+PID=`ps ax | grep $SVC.js | grep -v grep | awk '{print $1}'`
+[ -n "$PID" ] && kill -9 $PID
+
+ls-control scan-services >/dev/null 2>&1
+
+exit 0

@@ -1,0 +1,10 @@
+{
+	"app": "com.cmcs.playersoundcloud",
+	"icon": "icon.png",
+	"id": "com.cmcs.playersoundcloud",
+	"loc_name": "SoundCloud Player",
+	"package_format_version": 2,
+	"vendor": "CMCS",
+	"version": "4.4.2",
+	"services": ["com.cmcs.playersoundcloud.service"]
+}

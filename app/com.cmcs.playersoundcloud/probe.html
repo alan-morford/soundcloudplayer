@@ -1,0 +1,187 @@
+<html>
+<head>
+  <title>TLS Probe</title>
+  <style type="text/css">
+    body { font-family: helvetica, sans-serif; font-size: 20px; background:#111; color:#eee;
+           margin:0; padding:12px; -webkit-user-select:none; }
+    h1 { font-size: 24px; margin:0 0 10px 0; }
+    .t { border-bottom:1px solid #333; padding:10px 0; }
+    .n { font-size:17px; color:#888; }
+    .r { font-size:22px; font-weight:bold; }
+    .pend { color:#e8c000; } .pass { color:#33dd33; } .fail { color:#ff4444; }
+    #verdict { margin-top:14px; padding:12px; background:#000; font-size:20px; line-height:1.4em; }
+  </style>
+<script type="text/javascript" src="js/sc-device.js"></script>
+</head>
+<body>
+  <h1>SoundCloud / webOS TLS probe</h1>
+  <div id="tests"></div>
+  <div id="verdict">running...</div>
+
+<script type="text/javascript">
+// Decisive pair is AUDIO-HTTPS vs XHR-HTTPS against the SAME host (samplelib.com,
+// which like SoundCloud's CDN rejects TLS 1.0/1.1 and offers no plain-http path).
+// If the XHR succeeds where the <audio> fails, the app's WebKit stack and the
+// media pipeline are demonstrably on different TLS stacks - which is exactly the
+// split metube.md describes, and means audio needs a plain-http relay.
+
+var TESTS = [
+  { id:'audio-local', kind:'audio', label:'1. <audio> local mp3 - does currentTime ADVANCE?',
+    url:'probe-local.mp3' },
+  { id:'audio-https', kind:'audio', label:'2. <audio> https mp3 - does currentTime ADVANCE?',
+    url:'https://samplelib.com/mp3/sample-3s.mp3' },
+  { id:'xhr-https',   kind:'xhr',   label:'3. XHR https samplelib (app WebKit stack)',
+    url:'https://samplelib.com/mp3/sample-3s.mp3' },
+  { id:'xhr-sc',      kind:'xhr',   label:'4. XHR https api.soundcloud.com (app WebKit stack)',
+    url:'https://api.soundcloud.com/tracks?q=test' }
+];
+
+var results = {};
+var TIMEOUT_MS = 20000;
+
+function log(s) { try { console.log('[TLSPROBE] ' + s); } catch(e) {} }
+
+function render() {
+  var h = '', i, t, r;
+  for (i = 0; i < TESTS.length; i++) {
+    t = TESTS[i]; r = results[t.id] || { state:'pend', msg:'waiting...' };
+    h += '<div class="t"><div class="n">' + t.label + '</div>' +
+         '<div class="r ' + r.state + '">' + r.state.toUpperCase() + ' - ' + r.msg + '</div></div>';
+  }
+  document.getElementById('tests').innerHTML = h;
+}
+
+function done(id, state, msg) {
+  if (results[id] && results[id].state !== 'pend') { return; }  // first result wins
+  results[id] = { state:state, msg:msg };
+  log(id + ' = ' + state + ' (' + msg + ')');
+  render();
+  verdict();
+}
+
+function mediaErr(el) {
+  var names = ['?', 'ABORTED', 'NETWORK', 'DECODE', 'SRC_NOT_SUPPORTED'];
+  try {
+    if (el.error && typeof el.error.code === 'number') {
+      return 'MEDIA_ERR_' + (names[el.error.code] || el.error.code);
+    }
+  } catch (e) {}
+  return 'error (no code)';
+}
+
+function runAudio(t) {
+  var el = new Audio();
+  var finished = false;
+  var gotLoad = false;
+  var ticks = 0;
+
+  function ok(what) { if (!finished) { finished = true; try { el.pause(); } catch(e){} done(t.id, 'pass', what); } }
+  function bad(what) { if (!finished) { finished = true; try { el.pause(); } catch(e){} done(t.id, 'fail', what); } }
+
+  // Loading is necessary but NOT sufficient - this device's playbin is missing
+  // the GStreamer "audioresample" element, so a file can load fine and still
+  // never produce a single sample. Only advancing currentTime counts as pass.
+  el.addEventListener('loadeddata', function() { gotLoad = true; log(t.id + ' loadeddata (not yet a pass)'); }, false);
+  el.addEventListener('error',      function() { bad(mediaErr(el) + (gotLoad ? ' after load' : '')); }, false);
+  el.addEventListener('stalled',    function() { log(t.id + ' stalled'); }, false);
+
+  var poll = setInterval(function() {
+    ticks++;
+    var ct = 0;
+    try { ct = el.currentTime || 0; } catch (e) {}
+    if (ct > 0.35) {
+      clearInterval(poll);
+      ok('PLAYING - currentTime reached ' + ct.toFixed(2) + 's');
+    } else if (ticks > 24) {   // ~12s
+      clearInterval(poll);
+      bad(gotLoad ? 'loaded but currentTime never advanced (silent pipeline)'
+                  : 'never loaded and never advanced');
+    }
+  }, 500);
+
+  try {
+    el.src = t.url;
+    el.load();
+    el.play();
+  } catch (e) {
+    bad('threw: ' + e);
+  }
+}
+
+function runXhr(t) {
+  var x = new XMLHttpRequest();
+  var finished = false;
+  setTimeout(function() {
+    if (!finished) { finished = true; done(t.id, 'fail', 'timeout after ' + (TIMEOUT_MS/1000) + 's'); }
+  }, TIMEOUT_MS);
+
+  x.onreadystatechange = function() {
+    if (x.readyState !== 4 || finished) { return; }
+    finished = true;
+    // Any HTTP status at all means the TLS handshake succeeded, which is what
+    // this test is actually asking - 401/404 from SoundCloud still counts.
+    if (x.status > 0) { done(t.id, 'pass', 'HTTP ' + x.status + ' (handshake OK)'); }
+    else { done(t.id, 'fail', 'status 0 - connection/TLS failure'); }
+  };
+  try { x.open('GET', t.url, true); x.send(null); }
+  catch (e) { finished = true; done(t.id, 'fail', 'threw: ' + e); }
+}
+
+function verdict() {
+  var n = 0, i;
+  for (i = 0; i < TESTS.length; i++) { if (results[TESTS[i].id]) { n++; } }
+  if (n < TESTS.length) { return; }
+
+  var a_local = results['audio-local'].state, a_https = results['audio-https'].state,
+      x_https  = results['xhr-https'].state,  x_sc    = results['xhr-sc'].state;
+  var v = '';
+
+  if (x_https === 'pass' && x_sc === 'pass') {
+    v += '<b class="pass">METADATA OK.</b> luna-tls13 is working - the app can reach the ' +
+         'SoundCloud API over https directly.<br><br>';
+  } else {
+    v += '<b class="fail">METADATA BROKEN.</b> The app WebKit stack still cannot do https. ' +
+         'Check luna-tls13 installed and the device rebooted.<br><br>';
+  }
+
+  if (a_local === 'pass' && a_https === 'pass') {
+    v += '<b class="pass">AUDIO WORKS VIA &lt;audio&gt;.</b> Keep SoundManager2 and stream direct.';
+  } else if (a_local !== 'pass' && a_https !== 'pass') {
+    v += '<b class="fail">&lt;audio&gt; IS DEAD ON THIS DEVICE.</b> Not even a local file plays - ' +
+         'matches mlbatbat\'s finding that playbin is missing GStreamer "audioresample". ' +
+         'Audio must go through a gst-launch service (fdsrc &lt;- curl), not &lt;audio&gt;.';
+  } else if (a_local === 'pass' && a_https !== 'pass') {
+    v += '<b class="fail">LOCAL AUDIO PLAYS, REMOTE DOES NOT.</b> That is the media-pipeline ' +
+         'TLS split - audio needs a plain-http relay or a curl-fed gst service.';
+  } else {
+    v += '<b class="fail">MIXED / UNEXPECTED.</b> Read the per-test lines above.';
+  }
+
+  document.getElementById('verdict').innerHTML = v;
+  log('VERDICT: ' + v.replace(/<[^>]+>/g, ' '));
+}
+
+function start() {
+  if (window.PalmSystem) {
+    window.PalmSystem.stageReady();
+    // Same landscape-per-device rule the app uses - see js/sc-device.js.
+    if (window.SCDevice) { SCDevice.applyLandscape(); }
+    else { window.PalmSystem.setWindowOrientation("right"); }
+  }
+  render();
+  log('probe starting, ' + TESTS.length + ' tests');
+  // Sequential-ish: stagger starts so a hung media load can't starve the others.
+  for (var i = 0; i < TESTS.length; i++) {
+    (function(t, delay) {
+      setTimeout(function() {
+        log('running ' + t.id + ' -> ' + t.url);
+        if (t.kind === 'audio') { runAudio(t); } else { runXhr(t); }
+      }, delay);
+    })(TESTS[i], i * 1200);
+  }
+}
+
+document.addEventListener('DOMContentLoaded', start, false);
+</script>
+</body>
+</html>
