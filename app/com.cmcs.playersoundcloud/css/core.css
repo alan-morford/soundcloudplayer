@@ -119,6 +119,14 @@ h1 {
   font-size:16px;
 }
 
+/* Track artwork under the round player - see fitArtwork() in view.js. */
+#artwork {
+  position: absolute;
+  display: none;
+  border-radius: 4px;
+  -webkit-box-shadow: 0 2px 10px rgba(0,0,0,0.6);
+}
+
 #playlist  {
   position:absolute;
   right:5px;

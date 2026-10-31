@@ -96,17 +96,29 @@
 			for (var i = 0; i < tc.length; i++) {
 				var proto = tc[i].format && tc[i].format.protocol;
 				if (proto && proto.indexOf('encrypted') > -1) { encrypted = true; continue; }
+				var mime = (tc[i].format && tc[i].format.mime_type) || '';
+				// AAC in fragmented MP4: what nearly every track offers since
+				// 2026-10. aac_160k when present, else whichever AAC (some
+				// tracks have only aac_96k). Only the gst stream mode can play it.
+				if (proto === 'hls' && mime.indexOf('audio/mp4') === 0 &&
+					(!out._wpAac || tc[i].preset === 'aac_160k')) { out._wpAac = tc[i].url; }
 				if (proto === 'progressive' && !out._wpProgressive) { out._wpProgressive = tc[i].url; }
 				else if (proto === 'hls' && !out._wpHls &&
 						 tc[i].format.mime_type &&
-						 tc[i].format.mime_type.indexOf('mpeg') > -1) { out._wpHls = tc[i].url; }
+						 // Exact match: 'audio/mpegurl' (the abr_sq preset, which
+						 // 404s anonymously) also contains 'mpeg'. Since 2026-10
+						 // most tracks offer only AAC fMP4 HLS plus abr_sq, so a
+						 // substring test routed them to a guaranteed 404.
+						 tc[i].format.mime_type.split(';')[0] === 'audio/mpeg') { out._wpHls = tc[i].url; }
 			}
 		}
 
 		// Unplayable if DRM is present, or if a track that listed transcodings
 		// offered no plain path at all. Mock fixtures have no transcodings and
 		// are exempt.
-		out.unavailable = encrypted || (!!tc && !out._wpProgressive && !out._wpHls);
+		var gst = cfg().STREAM_MODE === 'gst';
+		out.unavailable = encrypted ||
+			(!!tc && !out._wpProgressive && !out._wpHls && !(gst && out._wpAac));
 
 		return out;
 	}
@@ -416,15 +428,23 @@
 		var progressive = track._wpProgressive;
 		var hls = track._wpHls;
 		var chosen = progressive || hls;
+		var kind = progressive ? 'mp3-file' : 'mp3-hls';
 
-		if (!chosen) { cb('no plain mp3 transcoding for track ' + track.id, null); return; }
+		// gst mode streams segment by segment, so HLS is the better fit even
+		// for mp3: it seeks by segment rather than by guessed byte offset.
+		if (cfg().STREAM_MODE === 'gst') {
+			if (track._wpAac)  { chosen = track._wpAac; kind = 'aac-hls'; }
+			else if (hls)      { chosen = hls; kind = 'mp3-hls'; }
+		}
+
+		if (!chosen) { cb('no playable transcoding for track ' + track.id, null); return; }
 
 		wpAjax({
 			url: wpUrl(chosen, { track_authorization: track._wpAuth }),
 			dataType: 'json',
 			success: function(data) {
 				if (!data || !data.url) { cb('stream resolve returned no url', null); return; }
-				cb(null, { url: data.url, hls: !progressive });
+				cb(null, { url: data.url, hls: kind !== 'mp3-file', kind: kind });
 			},
 			error: function(xhr, status) {
 				cb('stream resolve failed: HTTP ' + xhr.status + ' (' + status + ')', null);
@@ -880,6 +900,9 @@
 
 	/** Drop every buffered file - used when the app is closing. */
 	SCApi.clearBuffer = function() {
+		// gst mode: closing the card must also stop the audio, which plays in
+		// the service's own process and would otherwise outlive the app.
+		if (cfg().STREAM_MODE === 'gst') { svc('streamStop', {}, function() {}); return; }
 		if (cfg().STREAM_MODE !== 'service') { return; }
 		svc('clearCache', {}, function() {});
 	};

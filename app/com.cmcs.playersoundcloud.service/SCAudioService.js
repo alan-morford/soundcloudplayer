@@ -103,9 +103,11 @@ function cachePathFor(trackId) {
 }
 
 function isCacheFile(name) {
-	// Matches finished buffers, .part files from an interrupted fetch, and the
-	// .hdr header dumps, so the startup sweep cannot leave any of them behind.
-	return name.indexOf(CACHE_PREFIX) === 0 && /\.mp3(\.part(\.hdr)?)?$/.test(name);
+	// Matches finished buffers, .part files from an interrupted fetch, the
+	// .hdr header dumps, and the streamer's per-segment files, so the startup
+	// sweep cannot leave any of them behind.
+	return name.indexOf(CACHE_PREFIX) === 0 &&
+		(/\.mp3(\.part(\.hdr)?)?$/.test(name) || /^\.scplayer_seg_\d+_\d+\.(seg|init)$/.test(name));
 }
 
 /* ------------------------------------------------------------------ fetcher */
@@ -504,6 +506,530 @@ var Fetcher = {
 // buffer; nothing here is meant to outlive the session that created it.
 Fetcher.clear();
 
+/* ------------------------------------------------------ gst streaming player */
+
+/*
+ * WHY THIS EXISTS (2026-10): SoundCloud stopped offering mp3 for almost every
+ * track. What's left is AAC in fragmented MP4 over HLS, and this device's
+ * <audio> (the stock media server) can't play AAC/MP4. gst-launch-0.10 can:
+ * `fdsrc fd=0 ! decodebin ! audioconvert ! pulsesink`, fed ADTS through its
+ * stdin, was heard playing a SoundCloud track on the TouchPad Go, and exits 0
+ * at end of stream. The shape is taken from the sibling mlbatbat11 service
+ * (live MLB radio), which proved a jailed service can run gst-launch at all.
+ *
+ * HOW: fetch the HLS playlist, then fetch segments one at a time to disk, at
+ * most AHEAD segments in front of what gst has been given. Each segment is
+ * converted to ADTS (fmp4-adts.js; mp3 segments go through as they are) and
+ * written to gst's stdin. The next write waits for stdin's 'drain' - i.e.
+ * until gst has actually consumed the previous one - so a paused or slow
+ * pipeline never makes this download the whole track into memory, and an
+ * hour-long mix costs the same as a song.
+ *
+ * gst-launch has no position query, so position is wall-clock time spent in
+ * PLAYING (minus pauses) added to the start of the segment playback began at.
+ * Seek restarts the pipeline at the segment containing the target, so it lands
+ * on a segment boundary (10 s for SoundCloud's AAC).
+ *
+ * One stream at a time: starting a new one tears down the old.
+ */
+var GST = '/usr/bin/gst-launch-0.10';
+var PACTL = '/usr/bin/pactl';
+var SINK = 'pcm_output';     // confirmed on the Go: `pactl list` -> module-alsa-sink sink_name=pcm_output
+var AHEAD = 3;               // segments downloaded ahead of the writer (~30 s of AAC)
+var SEG_RETRIES = 2;
+// Marks our gst-launch on the command line so leftovers can be found and
+// reaped without touching anyone else's gst (mlbatbat11 runs one too).
+var GST_MARK = 'name=scplayer';
+
+/**
+ * Signals go through /bin/sh's kill, NOT child.kill(). Measured on the Go in
+ * this jail: child.kill('SIGSTOP') worked, but SIGCONT and SIGKILL did not -
+ * after a seek and a stop, both old gst-launch processes were still alive (one
+ * still frozen from a pause). mlbatbat11 signals through sh for the same reason.
+ */
+function shKill(pid, sigs, cb) {
+	if (!pid) { return; }
+	var cmd = [];
+	for (var i = 0; i < sigs.length; i++) { cmd.push('kill -' + sigs[i] + ' ' + pid); }
+	try {
+		var c = cp.spawn('/bin/sh', ['-c', cmd.join('; ')]);
+		if (cb) { c.on('exit', function () { cb(); }); }
+	} catch (e) { log('kill ' + sigs.join(',') + ' ' + pid + ' failed: ' + e); }
+}
+
+/** Kill every gst-launch of ours except keepPid (0 = all of them). */
+function reapGst(keepPid) {
+	var cmd = "for p in `ps ax | grep '" + GST_MARK.replace('scplayer', 'scplaye[r]') +
+		"' | awk '{print $1}'`; do [ \"$p\" != \"" + (keepPid || 0) +
+		"\" ] && kill -CONT $p && kill -9 $p && echo $p; done";
+	try {
+		var c = cp.spawn('/bin/sh', ['-c', cmd]), out = '';
+		if (c.stdout) { c.stdout.on('data', function (d) { out += d; }); }
+		c.on('exit', function () {
+			out = out.replace(/\s+/g, ' ').replace(/^ | $/g, '');
+			if (out) { log('reaped stray gst-launch: ' + out); }
+		});
+	} catch (e) { log('reap failed: ' + e); }
+}
+
+function segFile(gen, n, ext) {
+	return CACHE_DIR + '/' + CACHE_PREFIX + 'seg_' + gen + '_' + n + '.' + ext;
+}
+
+function readFileBuffer(path) {
+	try { return fs.readFileSync(path); } catch (e) { return null; }
+}
+
+/**
+ * Media playlist -> { segments: [{url, dur}], init: url|null } or { error }.
+ * A master playlist comes back as { variant: url }.
+ */
+function parseMediaPlaylist(text, playlistUrl) {
+	var lines = String(text).split(/\r?\n/);
+	var base = playlistUrl.replace(/[^\/?]*(\?.*)?$/, '');
+	var origin = playlistUrl.replace(/^(https?:\/\/[^\/]+).*$/, '$1');
+	function abs(u) {
+		if (/^https?:\/\//.test(u)) { return u; }
+		if (u.charAt(0) === '/') { return origin + u; }
+		return base + u;
+	}
+	var out = { segments: [], init: null }, dur = 0, m;
+	for (var i = 0; i < lines.length; i++) {
+		var line = lines[i].replace(/^\s+|\s+$/g, '');
+		if (!line) { continue; }
+		if (line.indexOf('#EXT-X-KEY') === 0 && line.indexOf('METHOD=NONE') === -1) {
+			return { error: 'playlist is encrypted - not supported' };
+		}
+		if (line.indexOf('#EXT-X-MAP') === 0) {
+			m = line.match(/URI="([^"]+)"/);
+			if (m) { out.init = abs(m[1]); }
+			continue;
+		}
+		if (line.indexOf('#EXTINF:') === 0) { dur = parseFloat(line.substring(8)) || 0; continue; }
+		if (line.charAt(0) === '#') { continue; }
+		if (/\.m3u8(\?|$)/.test(line)) { return { variant: abs(line) }; }
+		out.segments.push({ url: abs(line), dur: dur });
+		dur = 0;
+	}
+	return out;
+}
+
+var Streamer = {
+	gen: 0,
+	s: null,        // the current session, or null
+	volume: 70,
+
+	/**
+	 * args: { trackId, url, kind: 'aac-hls'|'mp3-hls'|'mp3-file',
+	 *         startMs, durationMs, volume }
+	 * Returns at once; the app polls streamStatus.
+	 */
+	play: function (args) {
+		args = args || {};
+		if (!args.url || !args.kind) {
+			return { returnValue: false, errorText: 'streamPlay needs url and kind' };
+		}
+		if (typeof args.volume === 'number') { this.volume = args.volume; }
+		this._teardown();
+
+		var s = this.s = {
+			gen: ++this.gen,
+			trackId: String(args.trackId || ''),
+			kind: args.kind,
+			url: args.url,
+			durationMs: args.durationMs || 0,
+			state: 'starting',
+			segments: null,
+			init: null,
+			remux: null,
+			started: Date.now()
+		};
+		log('stream ' + s.trackId + ' (' + s.kind + ') gen ' + s.gen);
+
+		var self = this, startMs = Math.max(0, args.startMs || 0);
+		if (s.kind === 'mp3-file') {
+			// One "segment": the whole file. Seek becomes a byte-range request at
+			// 128 kbps (16 bytes/ms) - mp3 frames resync on their own.
+			s.segments = [{ url: s.url, dur: (s.durationMs || 0) / 1000 }];
+			this._startAt(s, startMs);
+		} else {
+			this._loadPlaylist(s, s.url, 0, function () { self._startAt(s, startMs); });
+		}
+		return this.status();
+	},
+
+	_loadPlaylist: function (s, url, depth, then) {
+		var self = this;
+		curl(['-sS', '-L', '--fail', '--max-time', '30', url], function (err, text) {
+			if (s !== self.s) { return; }
+			if (err) { self._error(s, 'playlist fetch failed: ' + err); return; }
+			var p = parseMediaPlaylist(text, url);
+			if (p.error) { self._error(s, p.error); return; }
+			if (p.variant) {
+				if (depth > 1) { self._error(s, 'playlist nesting too deep'); return; }
+				self._loadPlaylist(s, p.variant, depth + 1, then);
+				return;
+			}
+			if (!p.segments.length) { self._error(s, 'playlist has no segments'); return; }
+			s.segments = p.segments;
+			s.init = p.init;
+			if (s.kind !== 'aac-hls') { then(); return; }
+			if (!s.init) { self._error(s, 'AAC playlist has no EXT-X-MAP init segment'); return; }
+
+			var path = segFile(s.gen, 0, 'init');
+			curl(['-sS', '-L', '--fail', '--max-time', '30', '-o', path, s.init], function (e2) {
+				if (s !== self.s) { removeFile(path); return; }
+				var buf = e2 ? null : readFileBuffer(path);
+				removeFile(path);
+				if (!buf) { self._error(s, 'init segment fetch failed: ' + e2); return; }
+				var cfg = Fmp4Adts.parseInit(buf);
+				if (cfg.error) { self._error(s, cfg.error); return; }
+				s.remux = cfg;
+				then();
+			});
+		});
+	},
+
+	/** (Re)start the pipeline at the segment containing ms. */
+	_startAt: function (s, ms) {
+		var i = 0, t = 0;
+		while (i < s.segments.length - 1 && t + s.segments[i].dur * 1000 <= ms) {
+			t += s.segments[i].dur * 1000;
+			i++;
+		}
+		s.rangeFrom = 0;
+		if (s.kind === 'mp3-file' && ms > 0) { s.rangeFrom = Math.floor(ms * 16); t = ms; }
+
+		s.baseMs = t;           // where in the track this pipeline starts
+		s.playedMs = 0;         // PLAYING time banked across pauses
+		s.playingAt = 0;
+		s.next = i;             // next segment to download
+		s.writeIdx = i;         // next segment to hand to gst
+		s.ready = {};           // index -> file on disk
+		s.writing = false;
+		s.eosSent = false;
+		s.fails = 0;
+		s.state = 'starting';
+		this._spawnGst(s);
+		this._pump(s);
+	},
+
+	_spawnGst: function (s) {
+		var self = this, child;
+		var args = ['fdsrc', GST_MARK, 'fd=0', '!', 'decodebin', '!', 'audioconvert', '!', 'pulsesink'];
+		try { child = cp.spawn(GST, args); }
+		catch (e) { this._error(s, 'gst spawn failed: ' + e); return; }
+		s.child = child;
+		s.stderr = '';
+		// Belt and braces: anything of ours a kill missed dies now, so two
+		// pipelines never play over each other. Spares the one just started -
+		// the reap is async, so running it before the spawn could race it.
+		reapGst(child.pid);
+
+		if (child.stdout) {
+			child.stdout.on('data', function (d) {
+				if (s !== self.s || s.child !== child) { return; }
+				if (String(d).indexOf('to PLAYING') > -1 && s.state === 'starting') {
+					s.state = 'playing';
+					s.playingAt = Date.now();
+					log('playing ' + s.trackId + ' from ' + s.baseMs + 'ms, ' +
+						(Date.now() - s.started) + 'ms after request');
+					self._applyVolume(s, 5);
+					// A seek made while paused stays paused.
+					if (s.startPaused) { s.startPaused = false; self.pause(); }
+				}
+			});
+		}
+		if (child.stderr) {
+			child.stderr.on('data', function (d) {
+				s.stderr = (s.stderr + d).slice(-400);
+			});
+		}
+		if (child.stdin) {
+			child.stdin.on('drain', function () {
+				if (s !== self.s || s.child !== child) { return; }
+				s.writing = false;
+				self._write(s);
+				self._pump(s);
+			});
+			// EPIPE once gst has gone - the exit handler reports it.
+			child.stdin.on('error', function (e) { log('gst stdin: ' + e); });
+		}
+		child.on('exit', function (code, sig) {
+			if (s !== self.s || s.child !== child) { return; }   // we killed it
+			s.child = null;
+			if (s.eosSent && code === 0) {
+				self._bank(s);
+				s.state = 'ended';
+				log('ended ' + s.trackId);
+				self._cleanupFiles(s);
+				return;
+			}
+			self._error(s, 'gst exited (code ' + code + (sig ? ', ' + sig : '') + ')' +
+				(s.stderr ? ': ' + s.stderr.replace(/\s+/g, ' ') : ''));
+		});
+	},
+
+	/** Download the next segment if we're not already AHEAD of the writer. */
+	_pump: function (s) {
+		if (s !== this.s || s.dl || s.state === 'error' || s.state === 'ended') { return; }
+		if (s.next >= s.segments.length || s.next - s.writeIdx >= AHEAD) { return; }
+
+		var self = this, idx = s.next, path = segFile(s.gen, idx, 'seg');
+		var args = ['-sS', '-L', '--fail', '--max-time', s.kind === 'mp3-file' ? '900' : '60', '-o', path];
+		if (s.rangeFrom) { args.push('-r', s.rangeFrom + '-'); }
+		args.push(s.segments[idx].url);
+
+		s.dl = curl(args, function (err) {
+			if (s !== self.s) { removeFile(path); return; }
+			s.dl = null;
+			if (err) {
+				removeFile(path);
+				if (++s.fails > SEG_RETRIES) { self._error(s, 'segment ' + idx + ' failed: ' + err); return; }
+				log('segment ' + idx + ' retry ' + s.fails + ': ' + err);
+				setTimeout(function () { self._pump(s); }, 1000);
+				return;
+			}
+			s.fails = 0;
+			s.ready[idx] = path;
+			s.next = idx + 1;
+			self._write(s);
+			self._pump(s);
+		});
+	},
+
+	/** Hand the next ready segment to gst, or close stdin after the last. */
+	_write: function (s) {
+		if (s !== this.s || s.writing || !s.child || s.eosSent) { return; }
+		if (s.writeIdx >= s.segments.length) {
+			try { s.child.stdin.end(); } catch (e) {}
+			s.eosSent = true;
+			return;
+		}
+		var path = s.ready[s.writeIdx];
+		if (!path) { return; }   // not downloaded yet; _pump calls back here
+
+		var buf = readFileBuffer(path);
+		removeFile(path);
+		delete s.ready[s.writeIdx];
+		if (!buf) { this._error(s, 'segment ' + s.writeIdx + ' vanished from disk'); return; }
+
+		if (s.kind === 'aac-hls') {
+			var r = Fmp4Adts.remuxSegment(buf, s.remux);
+			if (r.error) { this._error(s, 'segment ' + s.writeIdx + ': ' + r.error); return; }
+			buf = r.data;
+		}
+		s.writeIdx++;
+
+		var flushed;
+		try { flushed = s.child.stdin.write(buf); }
+		catch (e) { this._error(s, 'write to gst failed: ' + e); return; }
+		if (flushed) {
+			// Taken whole by the pipe - keep going on the next tick.
+			var self = this;
+			setTimeout(function () { self._write(s); self._pump(s); }, 0);
+		} else {
+			s.writing = true;   // wait for 'drain'
+		}
+	},
+
+	_bank: function (s) {
+		if (s.state === 'playing' && s.playingAt) {
+			s.playedMs += Date.now() - s.playingAt;
+			s.playingAt = 0;
+		}
+	},
+
+	_error: function (s, msg) {
+		if (s !== this.s) { return; }
+		log('stream FAILED ' + s.trackId + ': ' + msg);
+		this._bank(s);
+		s.state = 'error';
+		s.error = msg;
+		this._killChildren(s);
+		this._cleanupFiles(s);
+	},
+
+	_signal: function (s, sig) {
+		if (s.child) { shKill(s.child.pid, [sig]); }
+	},
+
+	_suspendSink: function (yes) {
+		try { cp.spawn(PACTL, ['suspend-sink', SINK, yes ? '1' : '0']); }
+		catch (e) { log('suspend-sink failed: ' + e); }
+	},
+
+	_killChildren: function (s) {
+		var c = s.child, d = s.dl;
+		s.child = null;
+		s.dl = null;
+		// CONT first: a paused (SIGSTOPped) gst is otherwise left frozen.
+		if (c) { shKill(c.pid, ['CONT', '9']); }
+		if (d) { shKill(d.pid, ['9']); }
+	},
+
+	_cleanupFiles: function (s) {
+		for (var k in s.ready) {
+			if (s.ready.hasOwnProperty(k)) { removeFile(s.ready[k]); }
+		}
+		s.ready = {};
+		// A download killed mid-flight leaves its file behind.
+		if (s.next !== undefined) { removeFile(segFile(s.gen, s.next, 'seg')); }
+	},
+
+	_teardown: function () {
+		var s = this.s;
+		if (!s) { return; }
+		this.s = null;   // first, so every callback of the old session goes stale
+		s.state = 'stopped';
+		this._killChildren(s);
+		this._cleanupFiles(s);
+	},
+
+	/**
+	 * Pause = freeze gst only. NOT `pactl suspend-sink` (mlbatbat11's way, and
+	 * this file's until 4.4.5): every sound on the device - notifications,
+	 * keyboard clicks, other apps - goes through that one sink (pcm_output;
+	 * the palerts/pnotifications/... sinks are null-sinks routed into it), so
+	 * suspending it silenced the whole device for as long as a track sat
+	 * paused. A stopped client just stops feeding its own stream.
+	 */
+	pause: function () {
+		var s = this.s;
+		if (s && s.child && s.state === 'playing') {
+			this._bank(s);
+			this._signal(s, 'STOP');
+			s.state = 'paused';
+		} else if (s && s.state === 'starting') {
+			// No sound yet (playlist, first segment, gst startup). Remember it
+			// and pause the moment gst reaches PLAYING - otherwise a pause
+			// tapped in the first few seconds was dropped and the track started
+			// anyway under a "paused" button.
+			s.startPaused = true;
+		}
+		return this.status();
+	},
+
+	resume: function () {
+		var s = this.s;
+		if (s && s.state === 'starting') { s.startPaused = false; }
+		if (s && s.child && s.state === 'paused') {
+			this._signal(s, 'CONT');
+			s.state = 'playing';
+			s.playingAt = Date.now();
+		}
+		return this.status();
+	},
+
+	/** Restart at ms, reusing the playlist already fetched. */
+	seek: function (args) {
+		var s = this.s;
+		var ms = Math.max(0, (args && args.ms) || 0);
+		if (!s || !s.segments) { return { returnValue: false, errorText: 'nothing to seek' }; }
+		if (s.durationMs && ms >= s.durationMs) { ms = Math.max(0, s.durationMs - 1000); }
+
+		var wasPaused = s.state === 'paused';
+		this._killChildren(s);
+		this._cleanupFiles(s);
+
+		// Same playlist, new generation, so no callback of the old pipeline can
+		// touch the new one.
+		var n = {
+			gen: ++this.gen, trackId: s.trackId, kind: s.kind, url: s.url,
+			durationMs: s.durationMs, segments: s.segments, init: s.init,
+			remux: s.remux, started: Date.now(), startPaused: wasPaused
+		};
+		this.s = n;
+		log('seek ' + n.trackId + ' to ' + ms + 'ms');
+		this._startAt(n, ms);
+		return this.status();
+	},
+
+	/**
+	 * With a gen (or, before the app learned the gen, a trackId), only stops
+	 * that stream: Luna calls from separate bridges aren't ordered, so an old
+	 * sound's stop can arrive after the next track's streamPlay. No args (the
+	 * app closing) stops whatever is playing.
+	 */
+	stop: function (args) {
+		args = args || {};
+		var s = this.s;
+		if (s && args.gen && args.gen !== s.gen) {
+			return { returnValue: true, state: 'ignored', reason: 'stale gen' };
+		}
+		if (s && !args.gen && args.trackId && String(args.trackId) !== s.trackId) {
+			return { returnValue: true, state: 'ignored', reason: 'other track' };
+		}
+		this._teardown();
+		return { returnValue: true, state: 'stopped' };
+	},
+
+	setVolume: function (args) {
+		var v = args && args.volume;
+		if (typeof v !== 'number' || isNaN(v)) { return { returnValue: false, errorText: 'volume must be a number' }; }
+		this.volume = Math.max(0, Math.min(100, v));
+		if (this.s && this.s.child) { this._applyVolume(this.s, 3); }
+		return { returnValue: true, volume: this.volume };
+	},
+
+	/** Per-stream volume through PulseAudio, found by gst's pid (from mlbatbat11). */
+	_applyVolume: function (s, retries) {
+		var self = this;
+		if (!s.child || !s.child.pid) { return; }
+		var pid = String(s.child.pid), out = '', list;
+		try { list = cp.spawn(PACTL, ['list', 'sink-inputs']); }
+		catch (e) { log('pactl list failed: ' + e); return; }
+		if (list.stdout) { list.stdout.on('data', function (d) { out += d; }); }
+		list.on('exit', function () {
+			if (s !== self.s || !s.child) { return; }
+			var lines = out.split('\n'), cur = null, idx = null;
+			for (var i = 0; i < lines.length && idx === null; i++) {
+				var m = lines[i].match(/^Sink Input #(\d+)/);
+				if (m) { cur = m[1]; continue; }
+				if (cur !== null && lines[i].indexOf('application.process.id') > -1 &&
+					lines[i].indexOf('"' + pid + '"') > -1) { idx = cur; }
+			}
+			if (idx === null) {
+				if (retries > 0) { setTimeout(function () { self._applyVolume(s, retries - 1); }, 300); }
+				else { log('no sink-input for gst pid ' + pid + '; volume not applied'); }
+				return;
+			}
+			var raw = String(Math.round(self.volume / 100 * 65536));
+			try { cp.spawn(PACTL, ['set-sink-input-volume', idx, raw]); }
+			catch (e) { log('set-sink-input-volume failed: ' + e); }
+		});
+	},
+
+	status: function () {
+		var s = this.s;
+		if (!s) { return { returnValue: true, state: 'none' }; }
+		var pos = s.baseMs || 0;
+		pos += s.playedMs || 0;
+		if (s.state === 'playing' && s.playingAt) { pos += Date.now() - s.playingAt; }
+		if (s.durationMs && pos > s.durationMs) { pos = s.durationMs; }
+		var out = {
+			returnValue: true,
+			trackId: s.trackId,
+			state: s.state,
+			positionMs: Math.round(pos),
+			durationMs: s.durationMs,
+			gen: s.gen
+		};
+		if (s.segments) {
+			out.segmentsTotal = s.segments.length;
+			out.segmentsSent = s.writeIdx || 0;
+		}
+		if (s.error) { out.errorText = s.error; }
+		return out;
+	}
+};
+
+// Builds up to 4.4.5 suspended the whole audio sink on pause; one that died
+// while paused would have left every sound on the device silenced. Undo that,
+// and reap any gst-launch of ours a dead service left running.
+Streamer._suspendSink(false);
+reapGst(0);
+
 /* ------------------------------------------------------- generic http proxy */
 
 /**
@@ -665,5 +1191,49 @@ HttpRequestCommandAssistant.prototype.run = function (future) {
 	httpRequest(readArgs(this, future), function (result) {
 		future.result = result;
 	});
+	return future;
+};
+
+/* ------------------------------------------------- streaming player commands */
+
+var StreamPlayCommandAssistant = function () {};
+StreamPlayCommandAssistant.prototype.run = function (future) {
+	future.result = Streamer.play(readArgs(this, future));
+	return future;
+};
+
+var StreamPauseCommandAssistant = function () {};
+StreamPauseCommandAssistant.prototype.run = function (future) {
+	future.result = Streamer.pause();
+	return future;
+};
+
+var StreamResumeCommandAssistant = function () {};
+StreamResumeCommandAssistant.prototype.run = function (future) {
+	future.result = Streamer.resume();
+	return future;
+};
+
+var StreamSeekCommandAssistant = function () {};
+StreamSeekCommandAssistant.prototype.run = function (future) {
+	future.result = Streamer.seek(readArgs(this, future));
+	return future;
+};
+
+var StreamStopCommandAssistant = function () {};
+StreamStopCommandAssistant.prototype.run = function (future) {
+	future.result = Streamer.stop(readArgs(this, future));
+	return future;
+};
+
+var StreamStatusCommandAssistant = function () {};
+StreamStatusCommandAssistant.prototype.run = function (future) {
+	future.result = Streamer.status();
+	return future;
+};
+
+var StreamVolumeCommandAssistant = function () {};
+StreamVolumeCommandAssistant.prototype.run = function (future) {
+	future.result = Streamer.setVolume(readArgs(this, future));
 	return future;
 };

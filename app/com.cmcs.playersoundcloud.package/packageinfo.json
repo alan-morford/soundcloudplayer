@@ -5,6 +5,6 @@
 	"loc_name": "SoundCloud Player",
 	"package_format_version": 2,
 	"vendor": "CMCS",
-	"version": "4.4.2",
+	"version": "4.5.0",
 	"services": ["com.cmcs.playersoundcloud.service"]
 }

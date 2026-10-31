@@ -80,7 +80,39 @@ So a full-length track is **only** available as HLS. `access` on a track says wh
 in: `playable` (full), `preview` (snippet only), `blocked` (metadata only) - which is why search
 passes `access=playable`.
 
-## How audio actually reaches the device
+## How audio plays since 4.5.0: streamed through gst-launch
+
+In October 2026 SoundCloud stopped offering mp3 for almost every track. What is left is AAC in
+fragmented MP4 over HLS (`aac_160k`, sometimes only `aac_96k`, an `EXT-X-MAP` `init.mp4` plus
+`dataNNN.m4s` segments). This device's `<audio>` cannot play AAC/MP4 at all, so the
+download-to-a-file path described in the next section only still serves the few old uploads that
+kept their mp3. `SCConfig.STREAM_MODE` is now `"gst"`:
+
+- **The service plays the audio itself**, the way the sibling `mlbatbat11` plays MLB radio:
+  `gst-launch-0.10 fdsrc name=scplayer fd=0 ! decodebin ! audioconvert ! pulsesink`, fed through
+  its stdin. Heard on the TouchPad Go, from a jailed service; it exits 0 at end of stream, which is
+  how the end of a track is detected.
+- **Each `.m4s` is repackaged as ADTS** by `fmp4-adts.js` (the AAC frames are copied unchanged,
+  each given a 7-byte ADTS header). Verified byte-identical to `ffmpeg -c copy -f adts` on seven
+  tracks. Old mp3 tracks go through the same pipeline untouched.
+- **Segments are fetched one at a time, at most three ahead** of what gst has consumed (stdin
+  `drain`), so an hour-long mix costs no more memory or disk than a song, and sound starts in
+  about 3 seconds whatever the length.
+- **Position is wall-clock time in PLAYING** (gst-launch has no position query); seek restarts the
+  pipeline at the segment containing the target, so it lands on a 10-second boundary.
+- **Pause freezes gst (SIGSTOP), and nothing else.** Not `pactl suspend-sink` - every sound on the
+  device goes through that one sink, so suspending it muted the whole tablet while a track sat
+  paused.
+- **Signals go through `/bin/sh -c kill`, never `child.kill()`**: in this jail `child.kill()`
+  delivered SIGSTOP but not SIGCONT or SIGKILL, which left old pipelines playing after a seek.
+- The app side is `js/src/gst-sound.js`, a stand-in for a SoundManager2 sound, so the canvas
+  player (progress ring, scrubbing, volume, play button) is unchanged.
+- **Notification-area controls** (`dashboard.html`, `js/sc-dashboard.js`): artwork, title,
+  back / play-pause / next, shown while a track is playing or paused. Opened with the same
+  `window.open(..., 'attributes={"window":"dashboard"}')` call Enyo's `Dashboard` makes
+  underneath; the page must call `PalmSystem.stageReady()` or webOS shows it blank.
+
+## How audio reached the device before 4.5.0 (mp3 only)
 
 `<audio>` cannot fetch https on this hardware, but it plays a local 44.1 kHz mp3 fine. So
 `com.cmcs.playersoundcloud.service` assembles the HLS stream into one local file and the app plays

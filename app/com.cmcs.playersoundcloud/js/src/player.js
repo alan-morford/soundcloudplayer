@@ -166,6 +166,26 @@
     createSound : function(o, fn) {
       var that = this;
 
+      // gst mode: the service streams and plays the audio itself (SoundCloud
+      // is AAC-only now, which <audio> can't play here). Mock/local sources
+      // have no `kind` and still go through SoundManager2.
+      if ((window.SCConfig || {}).STREAM_MODE === 'gst') {
+        SCApi.streamSourceUrl(o, function(err, src) {
+          if (err) {
+            try { console.log('[Player] no stream source: ' + err); } catch (e) {}
+            that.el.trigger('loaderror', { error: err });
+            return;
+          }
+          if (src && src.kind && /^https?:/.test(src.url)) {
+            that._createGstSound(o, src, fn);
+          } else {
+            o._resolved_stream_url = src.url;
+            that._createSoundWithUrl(o, fn);
+          }
+        });
+        return;
+      }
+
       // The stream URL is resolved through SCApi's single seam (direct vs
       // plain-http relay) before SoundManager2 ever sees it.
       SCApi.streamUrl(o, function(st) {
@@ -179,6 +199,37 @@
         o._resolved_stream_url = url;
         that._createSoundWithUrl(o, fn);
       });
+    },
+
+    _createGstSound : function(o, src, fn) {
+      var that = this;
+      if (this.sound) { this.sound.destruct(); }
+
+      this.sound = new GstSound({
+        src: src,
+        track: o,
+        volume: this.volume,
+        whileloading : function(value, total) {
+          that.el.trigger('buffering', { value : value, total: total });
+        },
+        whileplaying : function() {
+          that.el.trigger('playing', { value : this.position, total: o.duration });
+        },
+        onfinish : function() {
+          that.el.trigger('finished');
+        },
+        onstate : function(state) {
+          // The first sound takes a few seconds (playlist, first segment,
+          // gst startup) - say so rather than look hung.
+          if (state === 'starting') { that.el.trigger('fetchprogress', { label: 'Starting\u2026' }); }
+          if (state === 'playing')  { that.el.trigger('fetchprogress', { label: '' }); }
+        },
+        onerror : function(msg) {
+          that.el.trigger('loaderror', { error: msg });
+        }
+      });
+      if (fn) { fn(); }
+      this.el.trigger('sound:created');
     },
 
     _createSoundWithUrl : function(o, fn) {

@@ -115,6 +115,75 @@ $(function() {
     $('#playlist .content a.active').parent().next('li').find('a').click()
   });
 
+  // Track artwork in the empty space under the round player: centred on the
+  // circle, as large as fits between it and the bottom of the screen (the
+  // circle itself is 400px; ~300px is what's left below it on a 768px panel).
+  // A track with no artwork shows nothing.
+  var ART_GAP = 12;
+  var artwork = $('#artwork');
+  var artToken = 0;
+
+  var fitArtwork = function() {
+    // Measured from where the player really is, not assumed at (0,0): #ui is
+    // a .ui-box with 10px padding, and #player (no top/left of its own) sits
+    // inside it, while #artwork's top/left count from the padding edge. The
+    // first build assumed 0 and came out 10px left of the circle's centre.
+    var pos = player.el.position();
+    var top = pos.top + player.height + ART_GAP;
+    var size = Math.min(player.width, $('#ui').innerHeight() - top - ART_GAP);
+    if (size < 80) { artwork.hide(); return false; }   // no room worth using
+    artwork.css({
+      top: top,
+      left: Math.round(pos.left + (player.width - size) / 2),
+      width: size,
+      height: size
+    });
+    return true;
+  };
+
+  var showArtwork = function(track) {
+    var token = ++artToken;
+    artwork.hide();
+    var url = track && track.artwork_url;
+    if (!url) { return; }
+    url = String(url).replace(/^http:/, 'https:');
+    // artwork_url is the 100px "-large" image; t300x300 is an exact fit here.
+    var big = url.replace('-large.', '-t300x300.');
+
+    var tryLoad = function(src, fallback) {
+      var img = new Image();
+      img.onload = function() {
+        if (token !== artToken) { return; }   // a newer track got there first
+        artwork.attr('src', src);
+        if (fitArtwork()) { artwork.show(); }
+      };
+      img.onerror = function() {
+        if (token === artToken && fallback) { tryLoad(fallback, null); }
+      };
+      img.src = src;
+    };
+    tryLoad(big, big !== url ? url : null);
+  };
+
+  player.el.bind('trackinfo', function(e, data) { showArtwork(data); });
+  $(window).bind('resize', function() { if (artwork.is(':visible')) { fitArtwork(); } });
+
+  // Notification-area controls while the card is minimized (js/sc-dashboard.js).
+  var nextTrackLink = function() {
+    return $('#playlist .content a.active').parent().next('li').find('a');
+  };
+  var prevTrackLink = function() {
+    return $('#playlist .content a.active').parent().prev('li').find('a');
+  };
+  if (window.SCDash) {
+    SCDash.attach(player, {
+      next: function() { nextTrackLink().click(); },
+      hasNext: function() { return nextTrackLink().length > 0; },
+      prev: function() { prevTrackLink().click(); },
+      hasPrev: function() { return prevTrackLink().length > 0; }
+    });
+  }
+
   var appendTrackTimer;
   var updateTrackCount = function() {
     $('#buttons .playlist .count').text($('#playlist ul.queue li').length);
@@ -565,6 +634,12 @@ $(function() {
   // Percent, not kilobytes - the only thing the user actually wants to know is
   // how close this is to playing. It reaches 100% exactly as playback starts.
   player.el.bind('fetchprogress', function(e, st) {
+    // gst mode streams rather than downloading first, so it reports a label
+    // ("Starting...") instead of a percentage.
+    if (st && typeof st.label === 'string') {
+      $('.playlist-status').text(st.label);
+      return;
+    }
     var pct = (st && typeof st.percent === 'number') ? st.percent : 0;
     $('.playlist-status').text('Buffering ' + pct + '%');
   });

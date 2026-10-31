@@ -1,6 +1,6 @@
 {
 	"id": "com.cmcs.playersoundcloud.service",
-	"description": "SoundCloud Player audio buffer service -- assembles HLS to a local file so <audio> can play it, since this device's media pipeline is deliberately kept on TLS 1.0 (see SCAudioService.js header)",
+	"description": "SoundCloud Player audio service -- streams AAC/mp3 HLS through gst-launch (SoundCloud is AAC-only since 2026-10 and <audio> can't play AAC here), plus the older fetch-to-file path. See SCAudioService.js.",
 	"activityTimeout": 600,
 	"services": [
 		{
@@ -40,6 +40,41 @@
 				{
 					"name": "httpRequest",
 					"assistant": "HttpRequestCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "streamPlay",
+					"assistant": "StreamPlayCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "streamPause",
+					"assistant": "StreamPauseCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "streamResume",
+					"assistant": "StreamResumeCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "streamSeek",
+					"assistant": "StreamSeekCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "streamStop",
+					"assistant": "StreamStopCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "streamStatus",
+					"assistant": "StreamStatusCommandAssistant",
+					"public": true
+				},
+				{
+					"name": "streamVolume",
+					"assistant": "StreamVolumeCommandAssistant",
 					"public": true
 				}
 			]

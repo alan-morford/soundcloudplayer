@@ -6,6 +6,9 @@
 		}
 	},
 	{
+		"source": "fmp4-adts.js"
+	},
+	{
 		"source": "SCAudioService.js"
 	}
 ]

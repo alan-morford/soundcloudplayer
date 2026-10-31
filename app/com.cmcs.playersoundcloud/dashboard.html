@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SoundCloud Player</title>
+<!--
+  Notification-area "now playing" dashboard. Opened by js/sc-dashboard.js
+  with window.open(..., 'attributes={"window":"dashboard", ...}') - the same
+  call Enyo 1.0's enyo.Dashboard makes underneath (see its windows/agent.js),
+  without loading Enyo, which this app deliberately doesn't (its CSS paints a
+  grey frame around the app).
+
+  Same origin as the app (both file:// in the app folder), so this page talks
+  to window.opener.SCDash directly: it pulls the current state on load, the
+  app pushes updates by calling window.render(state), and button taps call
+  back into the app. Kept dependency-free on purpose - it is a separate window
+  with its own JS context, and should load instantly.
+-->
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #1b1b1b; color: #fff;
+    font-family: Prelude, Helvetica, Arial, sans-serif;
+    -webkit-user-select: none;
+  }
+  .row {
+    display: -webkit-box; -webkit-box-orient: horizontal; -webkit-box-align: center;
+    height: 100%; padding: 0 6px 0 8px; box-sizing: border-box;
+  }
+  .art {
+    width: 40px; height: 40px; border-radius: 3px; margin-right: 10px;
+    /* No size-in-shorthand on this 2011 WebKit; keep size separate and prefixed. */
+    background-color: #333; background-image: url(icon-sm.png);
+    background-position: center; background-repeat: no-repeat;
+    -webkit-background-size: 40px 40px; background-size: 40px 40px;
+  }
+  .info { -webkit-box-flex: 1; overflow: hidden; min-width: 0; }
+  .title, .text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title { font-size: 16px; font-weight: bold; line-height: 20px; }
+  .text  { font-size: 13px; color: #b8b8b8; line-height: 17px; }
+
+  .btn {
+    position: relative; width: 44px; height: 44px; margin-left: 2px;
+    border-radius: 22px;
+  }
+  .btn.down { background: rgba(255,255,255,0.15); }
+
+  /* Shapes drawn in CSS so they are crisp and need no images. */
+  .play:before {
+    content: ""; position: absolute; left: 17px; top: 13px;
+    border-style: solid; border-width: 9px 0 9px 14px;
+    border-color: transparent transparent transparent #fff;
+  }
+  .pause:before, .pause:after {
+    content: ""; position: absolute; top: 13px; width: 5px; height: 18px; background: #fff;
+  }
+  .pause:before { left: 15px; }
+  .pause:after  { left: 24px; }
+  .next:before {
+    content: ""; position: absolute; left: 14px; top: 13px;
+    border-style: solid; border-width: 9px 0 9px 12px;
+    border-color: transparent transparent transparent #fff;
+  }
+  .next:after {
+    content: ""; position: absolute; left: 27px; top: 13px; width: 4px; height: 18px; background: #fff;
+  }
+  .prev:before {
+    content: ""; position: absolute; left: 13px; top: 13px; width: 4px; height: 18px; background: #fff;
+  }
+  .prev:after {
+    content: ""; position: absolute; left: 17px; top: 13px;
+    border-style: solid; border-width: 9px 12px 9px 0;
+    border-color: transparent #fff transparent transparent;
+  }
+  .btn.disabled { opacity: 0.3; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <div class="art" id="art"></div>
+    <div class="info" id="info">
+      <div class="title" id="title">SoundCloud Player</div>
+      <div class="text" id="text"></div>
+    </div>
+    <div class="btn prev" id="prev"></div>
+    <div class="btn pause" id="toggle"></div>
+    <div class="btn next" id="next"></div>
+  </div>
+<script>
+(function() {
+  function $(id) { return document.getElementById(id); }
+  function app() {
+    try { return window.opener && window.opener.SCDash; } catch (e) { return null; }
+  }
+
+  var lastArt = null;
+
+  // Called by the app on every change, and once here on load.
+  window.render = function(st) {
+    if (!st) { return; }
+    $('title').textContent = st.title || 'SoundCloud Player';
+    $('text').textContent = st.text || '';
+    $('toggle').className = 'btn ' + (st.playing ? 'pause' : 'play');
+    $('next').className = 'btn next' + (st.hasNext ? '' : ' disabled');
+    $('prev').className = 'btn prev' + (st.hasPrev ? '' : ' disabled');
+
+    // Artwork is a remote image; the app icon stays underneath (it's the CSS
+    // background) if there is none or it fails to load.
+    if (st.artwork !== lastArt) {
+      lastArt = st.artwork;
+      $('art').style.backgroundImage = st.artwork
+        ? 'url("' + st.artwork.replace(/"/g, '%22') + '"), url(icon-sm.png)'
+        : 'url(icon-sm.png)';
+    }
+  };
+
+  function press(id, fn) {
+    var el = $(id);
+    el.addEventListener('mousedown', function() { el.className += ' down'; }, false);
+    el.addEventListener('mouseup', function() { el.className = el.className.replace(/ down/g, ''); }, false);
+    el.addEventListener('click', function(e) {
+      e.stopPropagation();
+      var a = app();
+      if (a) { fn(a); }
+    }, false);
+  }
+
+  press('toggle', function(a) { a.toggle(); });
+  press('next', function(a) { a.next(); });
+  press('prev', function(a) { a.prev(); });
+
+  // Anywhere else brings the app's card to the front.
+  document.body.addEventListener('click', function() {
+    var a = app();
+    if (a) { a.openApp(); }
+  }, false);
+
+  // Closing by swipe vs. by the app is told apart on the app side.
+  window.addEventListener('unload', function() {
+    var a = app();
+    if (a) { a.dashboardClosed(window); }
+  }, false);
+
+  var a = app();
+  if (a) { window.render(a.state()); }
+
+  // Required for EVERY webOS window, dashboards included: until it's called,
+  // LunaSysMgr shows nothing ("timed out in waiting for stageReady" in
+  // /var/log/messages) - that was the blank dashboard in the first build.
+  // Enyo's dashboard.html gets this for free from enyo.js.
+  if (window.PalmSystem && window.PalmSystem.stageReady) { window.PalmSystem.stageReady(); }
+})();
+</script>
+</body>
+</html>

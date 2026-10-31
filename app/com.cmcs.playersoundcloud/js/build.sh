@@ -18,6 +18,7 @@ cd "$(dirname "$0")"
 cat lib/jquery.min.js \
 	lib/sm2/soundmanager2-nodebug-jsmin.js \
 	src/sc-api.js \
+	src/gst-sound.js \
 	src/player.js \
 	src/info.js \
 	src/play.js \

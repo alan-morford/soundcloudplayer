@@ -30,7 +30,7 @@ var SCConfig = {
 	// Web-player client_id, lifted from a browser session HAR. Public in every
 	// soundcloud.com page load; rotates periodically. This is the fallback -
 	// see AUTO_REFRESH_CLIENT_ID below for how a rotated one is recovered.
-	WEBPLAYER_CLIENT_ID: "Pb72ranhoyt6gw7hM7TkzUItXlMWSNSo",
+	WEBPLAYER_CLIENT_ID: "OGA0P5R5U4CpyooNe9OUcnjIMxao2hB2",
 
 	// When an api-v2 call returns 401/403 - what a rotated client_id looks like
 	// - the service scrapes a current one from the web player's asset bundles
@@ -60,7 +60,11 @@ var SCConfig = {
 	//               but plays a local 44.1kHz mp3 fine.
 	//   "direct"  - <audio> fetches the https stream itself. Only correct on a
 	//               device whose media pipeline can do modern TLS.
-	STREAM_MODE: "service",
+	//   "gst"     - the service streams the HLS itself and plays it through
+	//               gst-launch-0.10. Required since 2026-10, when SoundCloud
+	//               went AAC-only for almost every track: <audio> here can't
+	//               play AAC/MP4 at all. Also plays the remaining mp3 tracks.
+	STREAM_MODE: "gst",
 
 	API_BASE: "https://api.soundcloud.com",
 

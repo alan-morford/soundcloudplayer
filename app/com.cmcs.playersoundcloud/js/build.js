@@ -174,17 +174,29 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
 			for (var i = 0; i < tc.length; i++) {
 				var proto = tc[i].format && tc[i].format.protocol;
 				if (proto && proto.indexOf('encrypted') > -1) { encrypted = true; continue; }
+				var mime = (tc[i].format && tc[i].format.mime_type) || '';
+				// AAC in fragmented MP4: what nearly every track offers since
+				// 2026-10. aac_160k when present, else whichever AAC (some
+				// tracks have only aac_96k). Only the gst stream mode can play it.
+				if (proto === 'hls' && mime.indexOf('audio/mp4') === 0 &&
+					(!out._wpAac || tc[i].preset === 'aac_160k')) { out._wpAac = tc[i].url; }
 				if (proto === 'progressive' && !out._wpProgressive) { out._wpProgressive = tc[i].url; }
 				else if (proto === 'hls' && !out._wpHls &&
 						 tc[i].format.mime_type &&
-						 tc[i].format.mime_type.indexOf('mpeg') > -1) { out._wpHls = tc[i].url; }
+						 // Exact match: 'audio/mpegurl' (the abr_sq preset, which
+						 // 404s anonymously) also contains 'mpeg'. Since 2026-10
+						 // most tracks offer only AAC fMP4 HLS plus abr_sq, so a
+						 // substring test routed them to a guaranteed 404.
+						 tc[i].format.mime_type.split(';')[0] === 'audio/mpeg') { out._wpHls = tc[i].url; }
 			}
 		}
 
 		// Unplayable if DRM is present, or if a track that listed transcodings
 		// offered no plain path at all. Mock fixtures have no transcodings and
 		// are exempt.
-		out.unavailable = encrypted || (!!tc && !out._wpProgressive && !out._wpHls);
+		var gst = cfg().STREAM_MODE === 'gst';
+		out.unavailable = encrypted ||
+			(!!tc && !out._wpProgressive && !out._wpHls && !(gst && out._wpAac));
 
 		return out;
 	}
@@ -494,15 +506,23 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
 		var progressive = track._wpProgressive;
 		var hls = track._wpHls;
 		var chosen = progressive || hls;
+		var kind = progressive ? 'mp3-file' : 'mp3-hls';
 
-		if (!chosen) { cb('no plain mp3 transcoding for track ' + track.id, null); return; }
+		// gst mode streams segment by segment, so HLS is the better fit even
+		// for mp3: it seeks by segment rather than by guessed byte offset.
+		if (cfg().STREAM_MODE === 'gst') {
+			if (track._wpAac)  { chosen = track._wpAac; kind = 'aac-hls'; }
+			else if (hls)      { chosen = hls; kind = 'mp3-hls'; }
+		}
+
+		if (!chosen) { cb('no playable transcoding for track ' + track.id, null); return; }
 
 		wpAjax({
 			url: wpUrl(chosen, { track_authorization: track._wpAuth }),
 			dataType: 'json',
 			success: function(data) {
 				if (!data || !data.url) { cb('stream resolve returned no url', null); return; }
-				cb(null, { url: data.url, hls: !progressive });
+				cb(null, { url: data.url, hls: kind !== 'mp3-file', kind: kind });
 			},
 			error: function(xhr, status) {
 				cb('stream resolve failed: HTTP ' + xhr.status + ' (' + status + ')', null);
@@ -958,11 +978,248 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
 
 	/** Drop every buffered file - used when the app is closing. */
 	SCApi.clearBuffer = function() {
+		// gst mode: closing the card must also stop the audio, which plays in
+		// the service's own process and would otherwise outlive the app.
+		if (cfg().STREAM_MODE === 'gst') { svc('streamStop', {}, function() {}); return; }
 		if (cfg().STREAM_MODE !== 'service') { return; }
 		svc('clearCache', {}, function() {});
 	};
 
 	window.SCApi = SCApi;
+
+})(window);
+(function(window) {
+
+  /*
+   * GstSound - stands in for a SoundManager2 sound when audio plays through
+   * the service's gst-launch pipeline (SCConfig.STREAM_MODE "gst").
+   *
+   * Why: since 2026-10 SoundCloud serves almost everything as AAC in
+   * fragmented MP4, which this device's <audio> cannot play. The service
+   * repackages it and plays it with gst-launch instead (see SCAudioService.js).
+   *
+   * The player's layers only ever touch player.sound through this surface:
+   * play / pause / resume / paused, position / setPosition, volume /
+   * setVolume, meta, destruct, plus the whileplaying / whileloading /
+   * onfinish callbacks. Keeping exactly that shape is what lets the play
+   * button, progress ring, scrubbing and volume work unchanged.
+   *
+   * Position: the service reports it on each poll; between polls it is
+   * advanced locally so the progress ring (drawn at 30 fps) moves smoothly.
+   */
+
+  var POLL_MS = 500;
+  var TICK_MS = 100;
+  var SEEK_DEBOUNCE_MS = 350;   // scrubbing fires setPosition on every mousemove
+  var VOLUME_DEBOUNCE_MS = 200;
+
+  function log(msg) { try { console.log('[GstSound] ' + msg); } catch (e) {} }
+
+  function GstSound(opts) {
+    this.opts = opts;
+    this.src = opts.src;
+    this.meta = opts.track;
+    this.volume = opts.volume;
+    this.position = 0;
+    this.paused = false;
+    this.playState = 0;
+    this._started = false;
+    this._dead = false;
+    this._finished = false;
+    this._state = 'idle';
+    this._gen = null;
+    this._base = 0;
+    this._baseAt = 0;
+    this._lastSent = -1;
+  }
+
+  GstSound.prototype = {
+
+    _svc : function(method, params, cb) {
+      SCApi.service(method, params || {}, cb || function() {});
+    },
+
+    _duration : function() { return (this.meta && this.meta.duration) || 0; },
+
+    play : function() {
+      if (this._dead) { return; }
+      if (this._started) {
+        if (this.paused) { this.resume(); }
+        else if (this._state === 'ended') { this._finished = false; this.setPosition(0); }
+        return;
+      }
+      this._started = true;
+      this.playState = 1;
+      this._setState('starting');
+
+      var that = this;
+      this._svc('streamPlay', {
+        trackId: String(this.meta.id),
+        url: this.src.url,
+        kind: this.src.kind,
+        startMs: this.position,
+        durationMs: this._duration(),
+        volume: this.volume
+      }, function(err, st) {
+        if (that._dead) { return; }
+        if (err) { that._fail('could not start stream: ' + err); return; }
+        that._gen = st.gen;
+        that._apply(st);
+      });
+      this._startTimers();
+    },
+
+    pause : function() {
+      if (!this._started || this.paused || this._dead) { return; }
+      this.paused = true;
+      this._svc('streamPause');
+    },
+
+    resume : function() {
+      if (!this.paused || this._dead) { return; }
+      this.paused = false;
+      this._base = this.position;
+      this._baseAt = new Date().getTime();
+      this._svc('streamResume');
+    },
+
+    setPosition : function(ms) {
+      ms = Math.max(0, Math.min(parseInt(ms, 10) || 0, this._duration()));
+      this.position = ms;
+      this._base = ms;
+      this._baseAt = new Date().getTime();
+      if (!this._started || this._dead) { return; }
+
+      var that = this;
+      this._seeking = true;
+      clearTimeout(this._seekTimer);
+      this._seekTimer = setTimeout(function() {
+        that._finished = false;
+        that._svc('streamSeek', { ms: ms }, function(err, st) {
+          if (that._dead) { return; }
+          that._seeking = false;
+          if (err) { that._fail('seek failed: ' + err); return; }
+          that._gen = st.gen;
+          that._apply(st);
+        });
+      }, SEEK_DEBOUNCE_MS);
+    },
+
+    setVolume : function(v) {
+      this.volume = Math.max(0, Math.min(100, parseInt(v, 10) || 0));
+      if (this._dead) { return; }
+      var that = this;
+      clearTimeout(this._volTimer);
+      this._volTimer = setTimeout(function() {
+        that._svc('streamVolume', { volume: that.volume });
+      }, VOLUME_DEBOUNCE_MS);
+    },
+
+    destruct : function() {
+      if (this._dead) { return; }
+      this._dead = true;
+      this._stopTimers();
+      clearTimeout(this._seekTimer);
+      clearTimeout(this._volTimer);
+      // gen + trackId so a stop that reaches the service late can't kill
+      // the NEXT track's stream, which may already have started.
+      if (this._started) {
+        this._svc('streamStop', { gen: this._gen, trackId: String(this.meta.id) });
+      }
+    },
+
+    /* ------------------------------------------------------------ internals */
+
+    _startTimers : function() {
+      var that = this;
+      this._pollTimer = setInterval(function() { that._poll(); }, POLL_MS);
+      this._tickTimer = setInterval(function() { that._tick(); }, TICK_MS);
+    },
+
+    _stopTimers : function() {
+      clearInterval(this._pollTimer);
+      clearInterval(this._tickTimer);
+    },
+
+    _poll : function() {
+      if (this._dead || this._seeking) { return; }
+      var that = this;
+      this._svc('streamStatus', {}, function(err, st) {
+        if (that._dead || that._seeking) { return; }
+        if (err) { return; }   // one missed poll is not a failure
+        // Created synchronously by streamPlay, so 'none' after a start means
+        // the service process restarted and the stream is gone for good.
+        if (st.state === 'none' && that._gen !== null) {
+          that._fail('the audio service restarted');
+          return;
+        }
+        if (that._gen !== null && st.gen !== that._gen) { return; }   // stale
+        that._apply(st);
+      });
+    },
+
+    _apply : function(st) {
+      var now = new Date().getTime();
+      if (st.segmentsTotal && st.segmentsSent !== this._lastSent && this.opts.whileloading) {
+        this._lastSent = st.segmentsSent;
+        this.opts.whileloading.call(this, st.segmentsSent, st.segmentsTotal);
+      }
+
+      switch (st.state) {
+        case 'starting':
+          this._setState('starting');
+          break;
+        case 'playing':
+          this._setState('playing');
+          if (!this.paused) {
+            this._base = st.positionMs;
+            this._baseAt = now;
+            this.position = st.positionMs;
+          }
+          if (this.opts.whileplaying) { this.opts.whileplaying.call(this); }
+          break;
+        case 'paused':
+          this._setState('paused');
+          this.position = st.positionMs;
+          break;
+        case 'ended':
+          this._setState('ended');
+          this.position = this._duration();
+          if (!this._finished) {
+            this._finished = true;
+            this.playState = 0;
+            if (this.opts.onfinish) { this.opts.onfinish.call(this); }
+          }
+          break;
+        case 'error':
+          this._fail(st.errorText || 'stream failed');
+          break;
+      }
+    },
+
+    _tick : function() {
+      if (this._dead || this.paused || this._state !== 'playing') { return; }
+      var p = this._base + (new Date().getTime() - this._baseAt);
+      this.position = Math.min(p, this._duration());
+    },
+
+    _setState : function(s) {
+      if (s === this._state) { return; }
+      this._state = s;
+      if (this.opts.onstate) { this.opts.onstate.call(this, s); }
+    },
+
+    _fail : function(msg) {
+      if (this._dead) { return; }
+      log('failed: ' + msg);
+      this._stopTimers();
+      this._dead = true;
+      this._svc('streamStop', { gen: this._gen, trackId: String(this.meta.id) });
+      if (this.opts.onerror) { this.opts.onerror.call(this, msg); }
+    }
+  };
+
+  window.GstSound = GstSound;
 
 })(window);
 (function(window) {
@@ -1133,6 +1390,26 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
     createSound : function(o, fn) {
       var that = this;
 
+      // gst mode: the service streams and plays the audio itself (SoundCloud
+      // is AAC-only now, which <audio> can't play here). Mock/local sources
+      // have no `kind` and still go through SoundManager2.
+      if ((window.SCConfig || {}).STREAM_MODE === 'gst') {
+        SCApi.streamSourceUrl(o, function(err, src) {
+          if (err) {
+            try { console.log('[Player] no stream source: ' + err); } catch (e) {}
+            that.el.trigger('loaderror', { error: err });
+            return;
+          }
+          if (src && src.kind && /^https?:/.test(src.url)) {
+            that._createGstSound(o, src, fn);
+          } else {
+            o._resolved_stream_url = src.url;
+            that._createSoundWithUrl(o, fn);
+          }
+        });
+        return;
+      }
+
       // The stream URL is resolved through SCApi's single seam (direct vs
       // plain-http relay) before SoundManager2 ever sees it.
       SCApi.streamUrl(o, function(st) {
@@ -1146,6 +1423,37 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
         o._resolved_stream_url = url;
         that._createSoundWithUrl(o, fn);
       });
+    },
+
+    _createGstSound : function(o, src, fn) {
+      var that = this;
+      if (this.sound) { this.sound.destruct(); }
+
+      this.sound = new GstSound({
+        src: src,
+        track: o,
+        volume: this.volume,
+        whileloading : function(value, total) {
+          that.el.trigger('buffering', { value : value, total: total });
+        },
+        whileplaying : function() {
+          that.el.trigger('playing', { value : this.position, total: o.duration });
+        },
+        onfinish : function() {
+          that.el.trigger('finished');
+        },
+        onstate : function(state) {
+          // The first sound takes a few seconds (playlist, first segment,
+          // gst startup) - say so rather than look hung.
+          if (state === 'starting') { that.el.trigger('fetchprogress', { label: 'Starting\u2026' }); }
+          if (state === 'playing')  { that.el.trigger('fetchprogress', { label: '' }); }
+        },
+        onerror : function(msg) {
+          that.el.trigger('loaderror', { error: msg });
+        }
+      });
+      if (fn) { fn(); }
+      this.el.trigger('sound:created');
     },
 
     _createSoundWithUrl : function(o, fn) {
