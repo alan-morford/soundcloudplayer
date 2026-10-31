@@ -111,6 +111,11 @@ kept their mp3. `SCConfig.STREAM_MODE` is now `"gst"`:
   back / play-pause / next, shown while a track is playing or paused. Opened with the same
   `window.open(..., 'attributes={"window":"dashboard"}')` call Enyo's `Dashboard` makes
   underneath; the page must call `PalmSystem.stageReady()` or webOS shows it blank.
+- **Built-in updater** (`js/sc-updater.js`, as in MLB At Bat 11): at launch it asks GitHub for the
+  latest release of `SCConfig.UPDATE_REPO`, compares the tag with `appinfo.json`'s version, and
+  if newer offers the release notes and hands the attached `.ipk` to Preware. To test it, install
+  a build with a lower version - but remove the app first: ipkg reports success on a downgrade
+  and silently keeps the newer version.
 
 ## How audio reached the device before 4.5.0 (mp3 only)
 

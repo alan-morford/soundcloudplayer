@@ -127,6 +127,66 @@ h1 {
   -webkit-box-shadow: 0 2px 10px rgba(0,0,0,0.6);
 }
 
+/* Update-available popup (js/sc-updater.js). */
+#update-popup {
+  display: none;
+  position: absolute;
+  top: 0; left: 0; right: 0; bottom: 0;
+  z-index: 1000;
+  background: rgba(0,0,0,0.6);
+}
+  #update-popup .update-box {
+    position: absolute;
+    top: 50%; left: 50%;
+    width: 600px; height: 560px;
+    margin: -280px 0 0 -300px;
+    background: #2a2a2a;
+    border: 1px solid #555;
+    border-radius: 6px;
+    -webkit-box-shadow: 0 6px 24px rgba(0,0,0,0.7);
+    color: #ddd;
+    font-size: 15px;
+  }
+  #update-popup .update-title {
+    position: absolute; top: 16px; left: 0; right: 0;
+    text-align: center; font-size: 22px; font-weight: bold; color: #fff;
+  }
+  #update-popup .update-version {
+    position: absolute; top: 52px; left: 0; right: 0;
+    text-align: center; color: #9a9a9a;
+  }
+  /* A fixed-size wrapper with exactly one child, as iScroll 4 needs. */
+  #update-popup .update-changelog-wrap {
+    position: absolute; top: 84px; left: 20px; right: 20px; bottom: 76px;
+    overflow: hidden;
+    background: #1e1e1e;
+    border: 1px solid #444;
+    border-radius: 3px;
+  }
+  #update-popup .update-changelog {
+    position: relative;
+    padding: 12px 14px;
+    line-height: 21px;
+  }
+    #update-popup .update-changelog strong { color: #fff; }
+    #update-popup .update-changelog code { font-family: monospace; color: #9fd29f; }
+    #update-popup .update-changelog .bullet { padding-left: 14px; text-indent: -12px; }
+    #update-popup .update-changelog .gap { height: 10px; }
+  #update-popup .update-buttons {
+    position: absolute; left: 0; right: 0; bottom: 18px;
+    text-align: center;
+  }
+  #update-popup .update-button {
+    display: inline-block;
+    width: 170px; height: 42px; line-height: 42px;
+    margin: 0 10px;
+    border-radius: 4px;
+    background: #444;
+    color: #fff;
+    font-size: 17px;
+  }
+  #update-popup .update-button.primary { background: #11a811; }
+
 #playlist  {
   position:absolute;
   right:5px;

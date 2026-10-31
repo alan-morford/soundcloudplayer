@@ -8,6 +8,7 @@
   <script type="text/javascript" src="js/sc-mock.js"></script>
   <script type="text/javascript" src="js/build.js"></script>
   <script type="text/javascript" src="js/sc-dashboard.js"></script>
+  <script type="text/javascript" src="js/sc-updater.js"></script>
   <script type="text/javascript" src="demo/downpour.fm/js/view.js"></script>
   <!-- No enyo. This is a plain web app (appinfo type "web") and nothing here
        calls into the framework, but loading it injects enyo-build.css, whose
@@ -255,5 +256,19 @@ body {
   </div>
    </div> 
    <div id="footer"></div>
+  <!-- Update-available popup - js/sc-updater.js. -->
+  <div id="update-popup">
+    <div class="update-box">
+      <div class="update-title">Update Available</div>
+      <div class="update-version" id="update-version"></div>
+      <div class="update-changelog-wrap" id="update-changelog-wrap">
+        <div class="update-changelog" id="update-changelog"></div>
+      </div>
+      <div class="update-buttons">
+        <div class="update-button unselectable" id="update-cancel">Not now</div>
+        <div class="update-button primary unselectable" id="update-confirm">Update</div>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

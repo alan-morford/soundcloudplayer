@@ -73,5 +73,10 @@ var SCConfig = {
 	// excluded by default: this is a music player, not a preview sampler, and
 	// a queue of 30-second stubs is worse than a short queue of real tracks.
 	// Set true to include them - they are tagged "preview" in the list.
-	ALLOW_PREVIEWS: false
+	ALLOW_PREVIEWS: false,
+
+	// GitHub "owner/repo" whose latest release js/sc-updater.js checks at launch.
+	// Its tag (vX.Y.Z) is compared with appinfo.json's version, and its .ipk
+	// asset is handed to Preware. Empty turns the update check off.
+	UPDATE_REPO: "alan-morford/soundcloudplayer"
 };
