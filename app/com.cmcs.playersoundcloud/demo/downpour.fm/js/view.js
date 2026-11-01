@@ -122,6 +122,15 @@ $(function() {
   var ART_GAP = 12;
   var artwork = $('#artwork');
   var artToken = 0;
+  var artLoader = null;   // the in-flight Image - see tryLoad
+  // True once the current track's image has loaded. Kept apart from
+  // visibility: the keyboard shrinks the card, fitArtwork() then hides the art
+  // for lack of room, and it has to come back when the keyboard goes away.
+  var artReady = false;
+
+  var placeArtwork = function() {
+    if (artReady && fitArtwork()) { artwork.show(); }
+  };
 
   var fitArtwork = function() {
     // Measured from where the player really is, not assumed at (0,0): #ui is
@@ -143,6 +152,7 @@ $(function() {
 
   var showArtwork = function(track) {
     var token = ++artToken;
+    artReady = false;
     artwork.hide();
     var url = track && track.artwork_url;
     if (!url) { return; }
@@ -150,23 +160,37 @@ $(function() {
     // artwork_url is the 100px "-large" image; t300x300 is an exact fit here.
     var big = url.replace('-large.', '-t300x300.');
 
-    var tryLoad = function(src, fallback) {
-      var img = new Image();
+    // The loader is held in artLoader rather than only a local, so an old
+    // WebKit can't garbage-collect a detached Image mid-load (onload would
+    // then never fire).
+    var tryLoad = function(src, fallback, retried) {
+      var img = artLoader = new Image();
       img.onload = function() {
         if (token !== artToken) { return; }   // a newer track got there first
+        artLoader = null;
         artwork.attr('src', src);
-        if (fitArtwork()) { artwork.show(); }
+        artReady = true;
+        placeArtwork();
       };
       img.onerror = function() {
-        if (token === artToken && fallback) { tryLoad(fallback, null); }
+        if (token !== artToken) { return; }
+        if (fallback) { tryLoad(fallback, null, retried); return; }
+        // Both sizes failed. Try again once, a moment later, in case the first
+        // HTTPS connection to the image CDN failed while the app was starting.
+        try { console.log('[artwork] load failed: ' + src); } catch (e) {}
+        if (!retried) {
+          setTimeout(function() {
+            if (token === artToken) { tryLoad(big, big !== url ? url : null, true); }
+          }, 1500);
+        }
       };
       img.src = src;
     };
-    tryLoad(big, big !== url ? url : null);
+    tryLoad(big, big !== url ? url : null, false);
   };
 
   player.el.bind('trackinfo', function(e, data) { showArtwork(data); });
-  $(window).bind('resize', function() { if (artwork.is(':visible')) { fitArtwork(); } });
+  $(window).bind('resize', placeArtwork);
 
   // Notification-area controls while the card is minimized (js/sc-dashboard.js).
   var nextTrackLink = function() {

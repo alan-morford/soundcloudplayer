@@ -472,6 +472,27 @@ body {
   color: #9adc9a;
 }
 
+/* Queue rows get the same tappable dark bars as search results - the plain
+   14px text links were too small a target on the Go. */
+#playlist .playlist ul.queue li {
+  font-size: 17px;
+  line-height: 30px;
+  padding: 4px 8px;
+  background: #101010;
+  border: 1px solid #101010;
+  border-radius: 5px;
+  -webkit-border-radius: 5px;
+  margin-bottom: 8px;
+  opacity: 0.85;
+  overflow: hidden;
+}
+
+#playlist .playlist ul.queue li a {
+  font-size: 17px;
+  line-height: 30px;
+  display: block;
+}
+
 /* Playback/buffering messages sit with the queue, never under the search box. */
 #playlist .playlist .playlist-status {
   color: #9adc9a;
