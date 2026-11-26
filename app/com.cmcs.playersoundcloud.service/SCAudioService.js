@@ -51,6 +51,8 @@
 
 var cp = IMPORTS.require('child_process');
 var fs = IMPORTS.require('fs');
+var PalmCall = null;
+try { PalmCall = IMPORTS.foundations.Comms.PalmCall; } catch (e) {}
 
 var CURL = '/usr/bin/curl';
 
@@ -572,6 +574,22 @@ function reapGst(keepPid) {
 	} catch (e) { log('reap failed: ' + e); }
 }
 
+/**
+ * The sink-input playing for gst pid in `pactl list sink-inputs` output:
+ * { idx, pct } (pct = channel 0's volume), or null. Volume comes before the
+ * properties in each block, so the whole block is read first.
+ */
+function findSinkInput(text, pid) {
+	var blocks = String(text).split(/^Sink Input #/m);
+	for (var i = 1; i < blocks.length; i++) {
+		var b = blocks[i];
+		if (b.indexOf('application.process.id = "' + pid + '"') < 0) { continue; }
+		var v = b.match(/^\s*Volume:\s*0:\s*(\d+)%/m);
+		return { idx: b.match(/^(\d+)/)[1], pct: v ? parseInt(v[1], 10) : 100 };
+	}
+	return null;
+}
+
 function segFile(gen, n, ext) {
 	return CACHE_DIR + '/' + CACHE_PREFIX + 'seg_' + gen + '_' + n + '.' + ext;
 }
@@ -617,7 +635,8 @@ function parseMediaPlaylist(text, playlistUrl) {
 var Streamer = {
 	gen: 0,
 	s: null,        // the current session, or null
-	volume: 70,
+	volume: 70,     // the app's own volume, 0..100
+	sysSub: null,   // audiod status subscription (see _watchSystemVolume)
 
 	/**
 	 * args: { trackId, url, kind: 'aac-hls'|'mp3-hls'|'mp3-file',
@@ -631,6 +650,7 @@ var Streamer = {
 		}
 		if (typeof args.volume === 'number') { this.volume = args.volume; }
 		this._teardown();
+		this._watchSystemVolume();
 
 		var s = this.s = {
 			gen: ++this.gen,
@@ -721,6 +741,7 @@ var Streamer = {
 		catch (e) { this._error(s, 'gst spawn failed: ' + e); return; }
 		s.child = child;
 		s.stderr = '';
+		s.sysPct = null;    // audiod's level for this new pulse stream, read before our first write
 		// Belt and braces: anything of ours a kill missed dies now, so two
 		// pipelines never play over each other. Spares the one just started -
 		// the reap is async, so running it before the spawn could race it.
@@ -972,32 +993,88 @@ var Streamer = {
 		return { returnValue: true, volume: this.volume };
 	},
 
-	/** Per-stream volume through PulseAudio, found by gst's pid (from mlbatbat11). */
-	_applyVolume: function (s, retries) {
+	/**
+	 * Per-stream volume through PulseAudio, found by gst's pid (from mlbatbat11).
+	 *
+	 * The SYSTEM volume lives in this same field. Measured on the Go: audiod
+	 * applies the media volume (the hardware keys) by writing each stream's own
+	 * sink-input volume - already there the moment the stream appears, on a
+	 * curve (system 0 -> 0%, 10 -> 25%, 30 -> 34%, 50 -> 46%, 100 -> 100%) -
+	 * and the sinks stay at 100%. Writing the app volume straight in overwrote
+	 * the system level, so with the keys at 0 every new track played at 70%
+	 * until the next key press made audiod write it back.
+	 *
+	 * So the stream gets audiod's level x the app volume. audiod's level is read
+	 * off the stream before our first write (s.sysPct), and re-read whenever
+	 * audiod says the system volume changed - it has just overwritten ours then.
+	 *
+	 * opts.relearn: called for an audiod volume change; sysVol is its new value.
+	 */
+	_applyVolume: function (s, retries, opts) {
 		var self = this;
+		opts = opts || {};
 		if (!s.child || !s.child.pid) { return; }
-		var pid = String(s.child.pid), out = '', list;
+		var child = s.child, pid = String(child.pid), out = '', list;
 		try { list = cp.spawn(PACTL, ['list', 'sink-inputs']); }
 		catch (e) { log('pactl list failed: ' + e); return; }
 		if (list.stdout) { list.stdout.on('data', function (d) { out += d; }); }
 		list.on('exit', function () {
-			if (s !== self.s || !s.child) { return; }
-			var lines = out.split('\n'), cur = null, idx = null;
-			for (var i = 0; i < lines.length && idx === null; i++) {
-				var m = lines[i].match(/^Sink Input #(\d+)/);
-				if (m) { cur = m[1]; continue; }
-				if (cur !== null && lines[i].indexOf('application.process.id') > -1 &&
-					lines[i].indexOf('"' + pid + '"') > -1) { idx = cur; }
-			}
-			if (idx === null) {
-				if (retries > 0) { setTimeout(function () { self._applyVolume(s, retries - 1); }, 300); }
+			if (s !== self.s || s.child !== child) { return; }
+			var found = findSinkInput(out, pid);
+			if (!found) {
+				if (retries > 0) { setTimeout(function () { self._applyVolume(s, retries - 1, opts); }, 300); }
 				else { log('no sink-input for gst pid ' + pid + '; volume not applied'); }
 				return;
 			}
-			var raw = String(Math.round(self.volume / 100 * 65536));
-			try { cp.spawn(PACTL, ['set-sink-input-volume', idx, raw]); }
+			if (s.sysPct === null) {
+				// Untouched by us yet: what's there is audiod's level.
+				s.sysPct = found.pct;
+			} else if (opts.relearn) {
+				if (opts.sysVol === 0) {
+					s.sysPct = 0;
+				} else if (Math.abs(found.pct - s.lastPct) > 1) {
+					s.sysPct = found.pct;       // audiod has rewritten it
+				} else if (retries > 0) {
+					// audiod hasn't written it yet - look again shortly.
+					setTimeout(function () { self._applyVolume(s, retries - 1, opts); }, 400);
+					return;
+				}
+			}
+			var frac = (s.sysPct / 100) * (self.volume / 100);
+			s.lastPct = Math.round(frac * 100);
+			try { cp.spawn(PACTL, ['set-sink-input-volume', found.idx, String(Math.round(frac * 65536))]); }
 			catch (e) { log('set-sink-input-volume failed: ' + e); }
 		});
+	},
+
+	/**
+	 * Follow the system (hardware-key) volume, so the product above can be
+	 * re-applied after audiod overwrites it. One subscription for the service's
+	 * lifetime; it only matters while a stream is playing.
+	 */
+	_watchSystemVolume: function () {
+		if (this.sysSub || !PalmCall) { return; }
+		var self = this;
+		try {
+			this.sysSub = PalmCall.call('palm://com.palm.audio/media/', 'status', { subscribe: true });
+			this.sysSub.then(function onStatus(f) {
+				var r;
+				try { r = f.result; }
+				catch (e) { log('audio status subscription failed: ' + e); self.sysSub = null; return; }
+				if (r && r.action === 'changed' && r.changed && r.changed.indexOf('volume') > -1) {
+					var s = self.s;
+					if (s && s.child && s.sysPct !== null) {
+						setTimeout(function () {
+							self._applyVolume(s, 2, { relearn: true, sysVol: r.volume });
+						}, 300);
+					}
+				}
+				f.then(onStatus);
+			});
+		} catch (e) {
+			log('audio status subscribe failed: ' + e);
+			this.sysSub = null;
+		}
 	},
 
 	status: function () {

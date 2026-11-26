@@ -67,11 +67,10 @@
         x = e.clientX - (volumeOffset.left - window.scrollX),
         volume = (x/volumeWidth)*100;
 
-        if (that.player.sound) {
-          that.player.sound.setVolume(volume);
-        }
-
-        that.update(volume);
+        // Through volumeControl, not sound.setVolume: it also records
+        // player.volume (what the next track is created with) and fires the
+        // 'volume' event that persists it.
+        that.player.volumeControl(volume);
         return false;
       }
 

@@ -5,7 +5,7 @@
       selector      : '#player',
       width : 400,
       height: 400,
-      volume : storage.volume || 70, // in percent
+      volume : typeof storage.volume === 'number' ? storage.volume : 70, // in percent (0 is a real setting)
       soundManager  : {
         url : 'js/lib/sm2/swf/',
         flashVersion : 9,

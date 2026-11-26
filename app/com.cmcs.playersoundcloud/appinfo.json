@@ -1,6 +1,6 @@
 {
 	"id": "com.cmcs.playersoundcloud",
-	"version": "4.5.1",
+	"version": "4.5.2",
 	"vendor": "CMCS",
 	"type": "web",
 	"main": "index.html",

@@ -1229,7 +1229,7 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
       selector      : '#player',
       width : 400,
       height: 400,
-      volume : storage.volume || 70, // in percent
+      volume : typeof storage.volume === 'number' ? storage.volume : 70, // in percent (0 is a real setting)
       soundManager  : {
         url : 'js/lib/sm2/swf/',
         flashVersion : 9,
@@ -2015,11 +2015,10 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
         x = e.clientX - (volumeOffset.left - window.scrollX),
         volume = (x/volumeWidth)*100;
 
-        if (that.player.sound) {
-          that.player.sound.setVolume(volume);
-        }
-
-        that.update(volume);
+        // Through volumeControl, not sound.setVolume: it also records
+        // player.volume (what the next track is created with) and fires the
+        // 'volume' event that persists it.
+        that.player.volumeControl(volume);
         return false;
       }
 
