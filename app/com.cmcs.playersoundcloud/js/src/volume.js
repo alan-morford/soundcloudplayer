@@ -23,7 +23,15 @@
         return v;
       }
       return player.volume;
-    }
+    };
+
+    // The system volume moved (hardware keys): show and remember it without
+    // sending it back to the sound.
+    player.volumeShow = function(v) {
+      player.volume = v;
+      player.el.trigger('volume', v);
+      that.update(v);
+    };
   }
 
   Volume.prototype = {
@@ -66,6 +74,10 @@
         volumeOffset = that.el.offset(),
         x = e.clientX - (volumeOffset.left - window.scrollX),
         volume = (x/volumeWidth)*100;
+
+        // A GstSound plays at the system volume (the hardware keys), which
+        // an app can't set: the bar only shows it there.
+        if (that.player.sound && that.player.sound.systemVolume) { return false; }
 
         // Through volumeControl, not sound.setVolume: it also records
         // player.volume (what the next track is created with) and fires the

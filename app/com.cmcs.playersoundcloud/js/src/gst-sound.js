@@ -21,7 +21,6 @@
   var POLL_MS = 500;
   var TICK_MS = 100;
   var SEEK_DEBOUNCE_MS = 350;   // scrubbing fires setPosition on every mousemove
-  var VOLUME_DEBOUNCE_MS = 200;
 
   function log(msg) { try { console.log('[GstSound] ' + msg); } catch (e) {} }
 
@@ -30,6 +29,7 @@
     this.src = opts.src;
     this.meta = opts.track;
     this.volume = opts.volume;
+    this.systemVolume = true;   // the volume bar is display-only (see setVolume)
     this.position = 0;
     this.paused = false;
     this.playState = 0;
@@ -68,8 +68,7 @@
         url: this.src.url,
         kind: this.src.kind,
         startMs: this.position,
-        durationMs: this._duration(),
-        volume: this.volume
+        durationMs: this._duration()
       }, function(err, st) {
         if (that._dead) { return; }
         if (err) { that._fail('could not start stream: ' + err); return; }
@@ -115,14 +114,11 @@
       }, SEEK_DEBOUNCE_MS);
     },
 
+    // The volume is the system media volume (the hardware keys and their
+    // HUD) and an app can't set it - see SCAudioService.js _watchSystemVolume.
+    // So this only records the value; _apply follows the system's.
     setVolume : function(v) {
       this.volume = Math.max(0, Math.min(100, parseInt(v, 10) || 0));
-      if (this._dead) { return; }
-      var that = this;
-      clearTimeout(this._volTimer);
-      this._volTimer = setTimeout(function() {
-        that._svc('streamVolume', { volume: that.volume });
-      }, VOLUME_DEBOUNCE_MS);
     },
 
     destruct : function() {
@@ -130,7 +126,6 @@
       this._dead = true;
       this._stopTimers();
       clearTimeout(this._seekTimer);
-      clearTimeout(this._volTimer);
       // gen + trackId so a stop that reaches the service late can't kill
       // the NEXT track's stream, which may already have started.
       if (this._started) {
@@ -170,6 +165,11 @@
 
     _apply : function(st) {
       var now = new Date().getTime();
+      // The volume bar follows the hardware keys.
+      if (typeof st.systemVolume === 'number' && st.systemVolume !== this.volume) {
+        this.volume = st.systemVolume;
+        if (this.opts.onvolume) { this.opts.onvolume.call(this, st.systemVolume); }
+      }
       if (st.segmentsTotal && st.segmentsSent !== this._lastSent && this.opts.whileloading) {
         this._lastSent = st.segmentsSent;
         this.opts.whileloading.call(this, st.segmentsSent, st.segmentsTotal);

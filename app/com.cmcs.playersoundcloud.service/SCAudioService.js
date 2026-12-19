@@ -574,22 +574,6 @@ function reapGst(keepPid) {
 	} catch (e) { log('reap failed: ' + e); }
 }
 
-/**
- * The sink-input playing for gst pid in `pactl list sink-inputs` output:
- * { idx, pct } (pct = channel 0's volume), or null. Volume comes before the
- * properties in each block, so the whole block is read first.
- */
-function findSinkInput(text, pid) {
-	var blocks = String(text).split(/^Sink Input #/m);
-	for (var i = 1; i < blocks.length; i++) {
-		var b = blocks[i];
-		if (b.indexOf('application.process.id = "' + pid + '"') < 0) { continue; }
-		var v = b.match(/^\s*Volume:\s*0:\s*(\d+)%/m);
-		return { idx: b.match(/^(\d+)/)[1], pct: v ? parseInt(v[1], 10) : 100 };
-	}
-	return null;
-}
-
 function segFile(gen, n, ext) {
 	return CACHE_DIR + '/' + CACHE_PREFIX + 'seg_' + gen + '_' + n + '.' + ext;
 }
@@ -635,12 +619,12 @@ function parseMediaPlaylist(text, playlistUrl) {
 var Streamer = {
 	gen: 0,
 	s: null,        // the current session, or null
-	volume: 70,     // the app's own volume, 0..100
-	sysSub: null,   // audiod status subscription (see _watchSystemVolume)
+	sysVolume: null, // the system media volume, 0..100 (see _watchSystemVolume)
+	sysSub: null,    // audiod status subscription
 
 	/**
 	 * args: { trackId, url, kind: 'aac-hls'|'mp3-hls'|'mp3-file',
-	 *         startMs, durationMs, volume }
+	 *         startMs, durationMs }  (volume is the system's: see setVolume)
 	 * Returns at once; the app polls streamStatus.
 	 */
 	play: function (args) {
@@ -648,7 +632,6 @@ var Streamer = {
 		if (!args.url || !args.kind) {
 			return { returnValue: false, errorText: 'streamPlay needs url and kind' };
 		}
-		if (typeof args.volume === 'number') { this.volume = args.volume; }
 		this._teardown();
 		this._watchSystemVolume();
 
@@ -741,7 +724,6 @@ var Streamer = {
 		catch (e) { this._error(s, 'gst spawn failed: ' + e); return; }
 		s.child = child;
 		s.stderr = '';
-		s.sysPct = null;    // audiod's level for this new pulse stream, read before our first write
 		// Belt and braces: anything of ours a kill missed dies now, so two
 		// pipelines never play over each other. Spares the one just started -
 		// the reap is async, so running it before the spawn could race it.
@@ -755,7 +737,6 @@ var Streamer = {
 					s.playingAt = Date.now();
 					log('playing ' + s.trackId + ' from ' + s.baseMs + 'ms, ' +
 						(Date.now() - s.started) + 'ms after request');
-					self._applyVolume(s, 5);
 					// A seek made while paused stays paused.
 					if (s.startPaused) { s.startPaused = false; self.pause(); }
 				}
@@ -985,72 +966,33 @@ var Streamer = {
 		return { returnValue: true, state: 'stopped' };
 	},
 
-	setVolume: function (args) {
-		var v = args && args.volume;
-		if (typeof v !== 'number' || isNaN(v)) { return { returnValue: false, errorText: 'volume must be a number' }; }
-		this.volume = Math.max(0, Math.min(100, v));
-		if (this.s && this.s.child) { this._applyVolume(this.s, 3); }
-		return { returnValue: true, volume: this.volume };
-	},
-
 	/**
-	 * Per-stream volume through PulseAudio, found by gst's pid (from mlbatbat11).
-	 *
-	 * The SYSTEM volume lives in this same field. Measured on the Go: audiod
-	 * applies the media volume (the hardware keys) by writing each stream's own
-	 * sink-input volume - already there the moment the stream appears, on a
-	 * curve (system 0 -> 0%, 10 -> 25%, 30 -> 34%, 50 -> 46%, 100 -> 100%) -
-	 * and the sinks stay at 100%. Writing the app volume straight in overwrote
-	 * the system level, so with the keys at 0 every new track played at 70%
-	 * until the next key press made audiod write it back.
-	 *
-	 * So the stream gets audiod's level x the app volume. audiod's level is read
-	 * off the stream before our first write (s.sysPct), and re-read whenever
-	 * audiod says the system volume changed - it has just overwritten ours then.
-	 *
-	 * opts.relearn: called for an audiod volume change; sysVol is its new value.
+	 * Kept so an older app build calling streamVolume gets an answer, but it
+	 * changes nothing: the volume is the system's (see _watchSystemVolume).
 	 */
-	_applyVolume: function (s, retries, opts) {
-		var self = this;
-		opts = opts || {};
-		if (!s.child || !s.child.pid) { return; }
-		var child = s.child, pid = String(child.pid), out = '', list;
-		try { list = cp.spawn(PACTL, ['list', 'sink-inputs']); }
-		catch (e) { log('pactl list failed: ' + e); return; }
-		if (list.stdout) { list.stdout.on('data', function (d) { out += d; }); }
-		list.on('exit', function () {
-			if (s !== self.s || s.child !== child) { return; }
-			var found = findSinkInput(out, pid);
-			if (!found) {
-				if (retries > 0) { setTimeout(function () { self._applyVolume(s, retries - 1, opts); }, 300); }
-				else { log('no sink-input for gst pid ' + pid + '; volume not applied'); }
-				return;
-			}
-			if (s.sysPct === null) {
-				// Untouched by us yet: what's there is audiod's level.
-				s.sysPct = found.pct;
-			} else if (opts.relearn) {
-				if (opts.sysVol === 0) {
-					s.sysPct = 0;
-				} else if (Math.abs(found.pct - s.lastPct) > 1) {
-					s.sysPct = found.pct;       // audiod has rewritten it
-				} else if (retries > 0) {
-					// audiod hasn't written it yet - look again shortly.
-					setTimeout(function () { self._applyVolume(s, retries - 1, opts); }, 400);
-					return;
-				}
-			}
-			var frac = (s.sysPct / 100) * (self.volume / 100);
-			s.lastPct = Math.round(frac * 100);
-			try { cp.spawn(PACTL, ['set-sink-input-volume', found.idx, String(Math.round(frac * 65536))]); }
-			catch (e) { log('set-sink-input-volume failed: ' + e); }
-		});
+	setVolume: function () {
+		this._watchSystemVolume();
+		return { returnValue: true, volume: this.sysVolume, ignored: true };
 	},
 
 	/**
-	 * Follow the system (hardware-key) volume, so the product above can be
-	 * re-applied after audiod overwrites it. One subscription for the service's
-	 * lifetime; it only matters while a stream is playing.
+	 * There is ONE volume: the system media volume (the hardware keys and
+	 * their HUD). The service never writes the stream's PulseAudio volume.
+	 *
+	 * Why: audiod applies the media volume by writing each stream's own
+	 * sink-input volume, on a curve (system 0 -> 0%, 30 -> 34%, 50 -> 46%,
+	 * 100 -> 100%). 4.4.x-4.5.1 wrote the app volume into that same field and
+	 * clobbered the system level; 4.5.2 wrote system x app instead, but
+	 * audiod always writes first, so every key press was heard at the full
+	 * system level for ~0.3 s and then dropped by the app factor (measured on
+	 * the Go, 2026-12-19: 11 -> 40 went 18% -> 39% -> 27%; 11 -> 20 ended at
+	 * 20%, barely moved) - "the volume goes back".
+	 *
+	 * An in-app bar that sets the system volume would be the nicer fix, but
+	 * com.palm.audio/media/setVolume exists only on the private bus; on the
+	 * public bus, where this service and the app live, it is "Unknown
+	 * method" (every category). So the app's bar just shows sysVolume, which
+	 * status() hands it from this subscription.
 	 */
 	_watchSystemVolume: function () {
 		if (this.sysSub || !PalmCall) { return; }
@@ -1061,14 +1003,7 @@ var Streamer = {
 				var r;
 				try { r = f.result; }
 				catch (e) { log('audio status subscription failed: ' + e); self.sysSub = null; return; }
-				if (r && r.action === 'changed' && r.changed && r.changed.indexOf('volume') > -1) {
-					var s = self.s;
-					if (s && s.child && s.sysPct !== null) {
-						setTimeout(function () {
-							self._applyVolume(s, 2, { relearn: true, sysVol: r.volume });
-						}, 300);
-					}
-				}
+				if (r && typeof r.volume === 'number') { self.sysVolume = r.volume; }
 				f.then(onStatus);
 			});
 		} catch (e) {
@@ -1078,8 +1013,9 @@ var Streamer = {
 	},
 
 	status: function () {
+		this._watchSystemVolume();
 		var s = this.s;
-		if (!s) { return { returnValue: true, state: 'none' }; }
+		if (!s) { return { returnValue: true, state: 'none', systemVolume: this.sysVolume }; }
 		var pos = s.baseMs || 0;
 		pos += s.playedMs || 0;
 		if (s.state === 'playing' && s.playingAt) { pos += Date.now() - s.playingAt; }
@@ -1090,7 +1026,8 @@ var Streamer = {
 			state: s.state,
 			positionMs: Math.round(pos),
 			durationMs: s.durationMs,
-			gen: s.gen
+			gen: s.gen,
+			systemVolume: this.sysVolume
 		};
 		if (s.segments) {
 			out.segmentsTotal = s.segments.length;
@@ -1106,6 +1043,8 @@ var Streamer = {
 // and reap any gst-launch of ours a dead service left running.
 Streamer._suspendSink(false);
 reapGst(0);
+// No _watchSystemVolume() here: at load PalmCall has no bus handle yet and the
+// service crashes. play/setVolume/status start it.
 
 /* ------------------------------------------------------- generic http proxy */
 

@@ -218,6 +218,9 @@
         onfinish : function() {
           that.el.trigger('finished');
         },
+        onvolume : function(v) {
+          if (that.volumeShow) { that.volumeShow(v); }
+        },
         onstate : function(state) {
           // The first sound takes a few seconds (playlist, first segment,
           // gst startup) - say so rather than look hung.

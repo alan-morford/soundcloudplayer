@@ -1011,7 +1011,6 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
   var POLL_MS = 500;
   var TICK_MS = 100;
   var SEEK_DEBOUNCE_MS = 350;   // scrubbing fires setPosition on every mousemove
-  var VOLUME_DEBOUNCE_MS = 200;
 
   function log(msg) { try { console.log('[GstSound] ' + msg); } catch (e) {} }
 
@@ -1020,6 +1019,7 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
     this.src = opts.src;
     this.meta = opts.track;
     this.volume = opts.volume;
+    this.systemVolume = true;   // the volume bar is display-only (see setVolume)
     this.position = 0;
     this.paused = false;
     this.playState = 0;
@@ -1058,8 +1058,7 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
         url: this.src.url,
         kind: this.src.kind,
         startMs: this.position,
-        durationMs: this._duration(),
-        volume: this.volume
+        durationMs: this._duration()
       }, function(err, st) {
         if (that._dead) { return; }
         if (err) { that._fail('could not start stream: ' + err); return; }
@@ -1105,14 +1104,11 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
       }, SEEK_DEBOUNCE_MS);
     },
 
+    // The volume is the system media volume (the hardware keys and their
+    // HUD) and an app can't set it - see SCAudioService.js _watchSystemVolume.
+    // So this only records the value; _apply follows the system's.
     setVolume : function(v) {
       this.volume = Math.max(0, Math.min(100, parseInt(v, 10) || 0));
-      if (this._dead) { return; }
-      var that = this;
-      clearTimeout(this._volTimer);
-      this._volTimer = setTimeout(function() {
-        that._svc('streamVolume', { volume: that.volume });
-      }, VOLUME_DEBOUNCE_MS);
     },
 
     destruct : function() {
@@ -1120,7 +1116,6 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
       this._dead = true;
       this._stopTimers();
       clearTimeout(this._seekTimer);
-      clearTimeout(this._volTimer);
       // gen + trackId so a stop that reaches the service late can't kill
       // the NEXT track's stream, which may already have started.
       if (this._started) {
@@ -1160,6 +1155,11 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
 
     _apply : function(st) {
       var now = new Date().getTime();
+      // The volume bar follows the hardware keys.
+      if (typeof st.systemVolume === 'number' && st.systemVolume !== this.volume) {
+        this.volume = st.systemVolume;
+        if (this.opts.onvolume) { this.opts.onvolume.call(this, st.systemVolume); }
+      }
       if (st.segmentsTotal && st.segmentsSent !== this._lastSent && this.opts.whileloading) {
         this._lastSent = st.segmentsSent;
         this.opts.whileloading.call(this, st.segmentsSent, st.segmentsTotal);
@@ -1441,6 +1441,9 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
         },
         onfinish : function() {
           that.el.trigger('finished');
+        },
+        onvolume : function(v) {
+          if (that.volumeShow) { that.volumeShow(v); }
         },
         onstate : function(state) {
           // The first sound takes a few seconds (playlist, first segment,
@@ -1971,7 +1974,15 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
         return v;
       }
       return player.volume;
-    }
+    };
+
+    // The system volume moved (hardware keys): show and remember it without
+    // sending it back to the sound.
+    player.volumeShow = function(v) {
+      player.volume = v;
+      player.el.trigger('volume', v);
+      that.update(v);
+    };
   }
 
   Volume.prototype = {
@@ -2014,6 +2025,10 @@ try{c.o._externalInterfaceTest(false),ua(true,c.flashPollingInterval||(c.useHigh
         volumeOffset = that.el.offset(),
         x = e.clientX - (volumeOffset.left - window.scrollX),
         volume = (x/volumeWidth)*100;
+
+        // A GstSound plays at the system volume (the hardware keys), which
+        // an app can't set: the bar only shows it there.
+        if (that.player.sound && that.player.sound.systemVolume) { return false; }
 
         // Through volumeControl, not sound.setVolume: it also records
         // player.volume (what the next track is created with) and fires the
